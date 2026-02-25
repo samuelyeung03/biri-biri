@@ -1,0 +1,21 @@
+# Build outputs
+**/build/
+**/CMakeFiles/
+**/CMakeCache.txt
+**/cmake_install.cmake
+**/build.ninja
+
+# Python
+**/.venv/
+**/__pycache__/
+*.pyc
+
+# Logs and temp
+*.log
+*.tmp
+*.swp
+
+# OS/editor
+.DS_Store
+Thumbs.db
+.vscode/.history/

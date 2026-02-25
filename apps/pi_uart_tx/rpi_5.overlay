@@ -1,0 +1,4 @@
+&uart10 {
+	status = "okay";
+	current-speed = <230400>;
+};

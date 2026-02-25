@@ -1,0 +1,6 @@
+kernel=zephyr.bin
+enable_uart=1
+uart_2ndstage=1
+enable_rp1_uart=1
+dtoverlay=nvme
+dtoverlay=uart0-pi5
