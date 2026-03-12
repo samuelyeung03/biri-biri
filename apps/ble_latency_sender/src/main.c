@@ -20,10 +20,20 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/drivers/gpio.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <zephyr/console/console.h>
+#include <zephyr/random/random.h>
+
+/* GPIO one-way timing inputs */
+#define PIN_B_FWD  11   /* Relay → Sender:   P1.11 (gpio1) — PING arrived at B from A */
+#define PIN_B_RET  12   /* Relay → Sender:   P1.12 (gpio1) — echo arrived at B from C */
+#define PIN_C_RX   14   /* Receiver P1.14 (LED 3, gpio1) → Sender P1.14 — PING arrived at C from B */
+
+#define GPIO_EDGE_TIMEOUT_MS  1000  /* per-edge wait; soft fallback on timeout */
+#define ECHO_TIMEOUT_MS       3000  /* max wait for BLE echo */
 
 /* NUS RX characteristic: central writes here → peripheral receives */
 static struct bt_uuid_128 nus_rx_uuid = BT_UUID_INIT_128(
@@ -34,7 +44,8 @@ static struct bt_uuid_128 nus_tx_uuid = BT_UUID_INIT_128(
 	BT_UUID_128_ENCODE(0x6E400003, 0xB5A3, 0xF393, 0xE0A9, 0xE50E24DCCA9E));
 
 #define TARGET_NAME      "LatencyRLY"
-#define SEND_INTERVAL_MS  200
+#define SEND_INTERVAL_MS       250
+#define SEND_INTERVAL_JITTER_MS  230  /* sleep 20–480 ms to avoid phase-lock with CI */
 
 static struct bt_conn *default_conn;
 static uint16_t        nus_rx_handle;   /* write target (RX on peripheral) */
@@ -52,6 +63,42 @@ static uint16_t pending_interval_units;
  * Format with "%u.%02u ms" to get e.g. "7.50 ms" for 6 units. */
 #define IVAL_INT(u)   ((uint32_t)(u) * 5U / 4U)
 #define IVAL_FRAC(u)  (((uint32_t)(u) * 5U % 4U) * 25U)
+
+/* ── GPIO one-way timing ─────────────────────────────────────────── */
+static const struct device *gpio1_dev;  /* P1.11 B_FWD, P1.12 B_RET, P1.02 C_RX */
+static volatile int64_t t_b_fwd_us;
+static volatile int64_t t_c_rx_us;
+static volatile int64_t t_b_ret_us;
+static volatile int64_t g_echo_arrive_us;
+static K_SEM_DEFINE(sem_b_fwd, 0, 1);
+static K_SEM_DEFINE(sem_c_rx,  0, 1);
+static K_SEM_DEFINE(sem_b_ret, 0, 1);
+static K_SEM_DEFINE(sem_echo,  0, 1);
+static struct gpio_callback cb_b_fwd, cb_c_rx, cb_b_ret;
+
+static void isr_b_fwd(const struct device *dev, struct gpio_callback *cb,
+		      uint32_t pins)
+{
+	ARG_UNUSED(dev); ARG_UNUSED(cb); ARG_UNUSED(pins);
+	t_b_fwd_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+	k_sem_give(&sem_b_fwd);
+}
+
+static void isr_c_rx(const struct device *dev, struct gpio_callback *cb,
+		     uint32_t pins)
+{
+	ARG_UNUSED(dev); ARG_UNUSED(cb); ARG_UNUSED(pins);
+	t_c_rx_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+	k_sem_give(&sem_c_rx);
+}
+
+static void isr_b_ret(const struct device *dev, struct gpio_callback *cb,
+		      uint32_t pins)
+{
+	ARG_UNUSED(dev); ARG_UNUSED(cb); ARG_UNUSED(pins);
+	t_b_ret_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+	k_sem_give(&sem_b_ret);
+}
 
 /* ── Interval update helper ──────────────────────────────────────── */
 
@@ -178,6 +225,10 @@ static uint8_t on_notify(struct bt_conn *conn,
 		       sched_us / 1000, (sched_us % 1000) / 10,
 		       db_us, dc_us, db2_us);
 	}
+
+	/* Signal main loop that echo arrived (one-at-a-time gate + GPIO timing) */
+	g_echo_arrive_us = now_us;
+	k_sem_give(&sem_echo);
 
 	return BT_GATT_ITER_CONTINUE;
 }
@@ -393,9 +444,18 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	k_work_submit(&rescan_work);
 }
 
+static void on_phy_updated(struct bt_conn *conn,
+			   struct bt_conn_le_phy_info *info)
+{
+	printk("PHY updated: TX=%s RX=%s\n",
+	       info->tx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M",
+	       info->rx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M");
+}
+
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected    = on_connected,
 	.disconnected = on_disconnected,
+	.le_phy_updated = on_phy_updated,
 };
 
 /* ── Main ────────────────────────────────────────────────────────── */
@@ -420,22 +480,58 @@ int main(void)
 		printk("bt_enable failed: %d\n", err);
 		return err;
 	}
+	/* ── GPIO one-way timing init ─────────────────────────────── */
+	gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
+	if (!device_is_ready(gpio1_dev)) {
+		printk("gpio1 not ready — GPIO timing disabled\n");
+		gpio1_dev = NULL;
+	} else {
+		int gerr;
 
+		gerr = gpio_pin_configure(gpio1_dev, PIN_B_FWD, GPIO_INPUT | GPIO_PULL_DOWN);
+		printk("GPIO cfg B_FWD: %d\n", gerr);
+		gerr = gpio_pin_configure(gpio1_dev, PIN_B_RET, GPIO_INPUT | GPIO_PULL_DOWN);
+		printk("GPIO cfg B_RET: %d\n", gerr);
+		gerr = gpio_pin_configure(gpio1_dev, PIN_C_RX,  GPIO_INPUT | GPIO_PULL_DOWN);
+		printk("GPIO cfg C_RX:  %d\n", gerr);
+
+		gerr = gpio_pin_interrupt_configure(gpio1_dev, PIN_B_FWD, GPIO_INT_EDGE_RISING);
+		printk("GPIO int B_FWD: %d\n", gerr);
+		gerr = gpio_pin_interrupt_configure(gpio1_dev, PIN_B_RET, GPIO_INT_EDGE_RISING);
+		printk("GPIO int B_RET: %d\n", gerr);
+		gerr = gpio_pin_interrupt_configure(gpio1_dev, PIN_C_RX,  GPIO_INT_EDGE_RISING);
+		printk("GPIO int C_RX:  %d\n", gerr);
+
+		gpio_init_callback(&cb_b_fwd, isr_b_fwd, BIT(PIN_B_FWD));
+		gpio_init_callback(&cb_b_ret, isr_b_ret, BIT(PIN_B_RET));
+		gpio_init_callback(&cb_c_rx,  isr_c_rx,  BIT(PIN_C_RX));
+		gpio_add_callback(gpio1_dev, &cb_b_fwd);
+		gpio_add_callback(gpio1_dev, &cb_b_ret);
+		gpio_add_callback(gpio1_dev, &cb_c_rx);
+
+		printk("GPIO timing: P1.%d(B_FWD) P1.%d(B_RET) P1.%02d(C_RX) ready\n",
+		       PIN_B_FWD, PIN_B_RET, PIN_C_RX);
+	}
 	start_scan();
 
 	char msg[40];
 
 	while (1) {
-		k_sleep(K_MSEC(SEND_INTERVAL_MS));
-
 		if (!nus_ready || !default_conn) {
+			k_sleep(K_MSEC(SEND_INTERVAL_MS));
 			continue;
 		}
 
-		uint32_t n      = ++ping_count;
-		int64_t  tx_us  = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+		/* Reset semaphores before this round */
+		k_sem_reset(&sem_b_fwd);
+		k_sem_reset(&sem_c_rx);
+		k_sem_reset(&sem_b_ret);
+		k_sem_reset(&sem_echo);
 
-		snprintf(msg, sizeof(msg), "PING#%04u ts=%lld", n, tx_us);  /* ts in µs */
+		uint32_t n     = ++ping_count;
+		int64_t  tx_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+
+		snprintf(msg, sizeof(msg), "PING#%04u ts=%lld", n, tx_us);
 
 		err = bt_gatt_write_without_response(
 			default_conn, nus_rx_handle,
@@ -444,5 +540,55 @@ int main(void)
 		if (err && err != -ENOTCONN && err != -ENOMEM) {
 			printk("write failed: %d\n", err);
 		}
+
+		if (gpio1_dev == NULL) {
+			/* GPIO not wired — original fire-and-forget pacing */
+			k_sleep(K_MSEC(SEND_INTERVAL_MS - SEND_INTERVAL_JITTER_MS
+				       + (int32_t)(sys_rand32_get() % (2 * SEND_INTERVAL_JITTER_MS + 1))));
+			continue;
+		}
+
+		/* One-at-a-time: wait for B_FWD → C_RX → B_RET edges */
+		bool g_ok = true;
+
+		if (k_sem_take(&sem_b_fwd, K_MSEC(GPIO_EDGE_TIMEOUT_MS)) != 0) {
+			printk("[GPIO #%04u] B_FWD timeout  pin_level=%d\n",
+			       n, gpio_pin_get(gpio1_dev, PIN_B_FWD));
+			g_ok = false;
+		}
+		if (g_ok && k_sem_take(&sem_c_rx, K_MSEC(GPIO_EDGE_TIMEOUT_MS)) != 0) {
+			printk("[GPIO #%04u] C_RX  timeout  pin_level=%d\n",
+			       n, gpio_pin_get(gpio1_dev, PIN_C_RX));
+			g_ok = false;
+		}
+		if (g_ok && k_sem_take(&sem_b_ret, K_MSEC(GPIO_EDGE_TIMEOUT_MS)) != 0) {
+			printk("[GPIO #%04u] B_RET timeout  pin_level=%d\n",
+			       n, gpio_pin_get(gpio1_dev, PIN_B_RET));
+			g_ok = false;
+		}
+
+		/* Wait for BLE echo (on_notify prints [RTT]/[BRK] and gives sem_echo) */
+		bool e_ok = (k_sem_take(&sem_echo, K_MSEC(ECHO_TIMEOUT_MS)) == 0);
+
+		if (g_ok && e_ok) {
+			int64_t ab   = t_b_fwd_us       - tx_us;
+			int64_t bc   = t_c_rx_us        - t_b_fwd_us;
+			int64_t cb   = t_b_ret_us       - t_c_rx_us;
+			int64_t ba   = g_echo_arrive_us - t_b_ret_us;
+
+			printk("[GPIO #%04u] "
+			       "A->B=%lld.%02lld "
+			       "B->C=%lld.%02lld "
+			       "C->B=%lld.%02lld "
+			       "B->A=%lld.%02lld ms\n",
+			       n,
+			       ab / 1000, (ab % 1000) / 10,
+			       bc / 1000, (bc % 1000) / 10,
+			       cb / 1000, (cb % 1000) / 10,
+			       ba / 1000, (ba % 1000) / 10);
+		}
+
+		k_sleep(K_MSEC(SEND_INTERVAL_MS - SEND_INTERVAL_JITTER_MS
+			       + (int32_t)(sys_rand32_get() % (2 * SEND_INTERVAL_JITTER_MS + 1))));
 	}
 }

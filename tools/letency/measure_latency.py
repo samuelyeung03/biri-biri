@@ -40,6 +40,8 @@ import collections
 import statistics
 import sys
 import queue
+import configparser
+from pathlib import Path
 
 try:
     import serial
@@ -68,13 +70,16 @@ def _find_console_port(snr: str) -> str | None:
     return matches[0] if matches else None
 
 
-# J-Link serial numbers for each role
-# NOTE: 001057724941 has a broken UART console (flashing works, no serial output).
-# Receiver firmware is flashed there since receiver console is not needed.
-# Relay firmware is on 001057794629 which has a working console.
-_SNR_SENDER   = "001057706854"
-_SNR_RECEIVER = "001057724941"  # broken console → auto-detect returns None → fallback port used
-_SNR_RELAY    = "001057794629"
+# ── Load shared config ────────────────────────────────────────────────────────────────────────────────────
+_CFG_PATH = Path(__file__).resolve().parent / "config.ini"
+_cfg = configparser.ConfigParser()
+_cfg.read(_CFG_PATH)
+
+_SNR_SENDER   = _cfg["boards"]["snr_sender"]
+_SNR_RECEIVER = _cfg["boards"]["snr_receiver"]
+_SNR_RELAY    = _cfg["boards"]["snr_relay"]
+BAUD_DEFAULT  = int(_cfg["serial"]["baud"])
+DEFAULT_WINDOW = int(_cfg["measurement"]["default_window"])
 
 # ── ANSI colour helpers ────────────────────────────────────────────
 RESET  = "\033[0m"
@@ -93,6 +98,10 @@ def cprint(colour, msg):
 RE_RTT = re.compile(r'\[RTT #(\d+)\] rtt=(-?[\d.]+) ms\s+one_way~(-?[\d.]+) ms')
 # Sender logs: [BRK #0001] sched+air=X.XX ms  B_fwd=N us  C_echo=N us  B_ret=N us
 RE_BRK = re.compile(r'\[BRK #(\d+)\] sched\+air=([\d.]+) ms\s+B_fwd=(\d+) us\s+C_echo=(\d+) us\s+B_ret=(\d+) us')
+# Sender logs: [GPIO #0001] A->B=X.XX B->C=X.XX C->B=X.XX B->A=X.XX ms
+RE_GPIO = re.compile(
+    r'\[GPIO #(\d+)\]\s+A->B=(-?[\d.]+)\s+B->C=(-?[\d.]+)\s+C->B=(-?[\d.]+)\s+B->A=(-?[\d.]+) ms'
+)
 # Relay logs: [B FWD #NNNN] and [B RET #NNNN]
 RE_B_FWD = re.compile(r'\[B FWD #(\d+)\]')
 RE_B_RET = re.compile(r'\[B RET #(\d+)\]')
@@ -100,17 +109,22 @@ RE_B_RET = re.compile(r'\[B RET #(\d+)\]')
 RE_C_RX  = re.compile(r'\[C RX #(\d+)\]')
 
 # ── Shared state ───────────────────────────────────────────────────
-lock           = threading.Lock()
-latencies_all  : list[int] = []     # one-way estimates (rtt/2)
-rtt_all        : list[float] = []   # full round-trip times (ms, 2dp)
-window         : collections.deque  # filled in main()
+lock        = threading.Lock()
+rtt_all     : list[float] = []   # full round-trip times (ms)
+window      : collections.deque  # filled in main()
+
+# GPIO per-hop samples
+gpio_ab_all  : list[float] = []
+gpio_bc_all  : list[float] = []
+gpio_cb_all  : list[float] = []
+gpio_ba_all  : list[float] = []
+gpio_fwd_all : list[float] = []  # real forward A→C (A→B + B→C)
+gpio_ret_all : list[float] = []  # real return  C→A (C→B + B→A)
 
 # ── Stats printer ─────────────────────────────────────────────────
 def print_stats(rtt_ms: float) -> None:
-    one_way = rtt_ms / 2
     with lock:
         rtt_all.append(rtt_ms)
-        latencies_all.append(one_way)
         window.append(rtt_ms)
         n       = len(rtt_all)
         w_list  = list(window)
@@ -129,7 +143,7 @@ def print_stats(rtt_ms: float) -> None:
 
     print(
         f"  #{n:>5}  "
-        f"rtt={col}{rtt_ms:>7.2f} ms{RESET}  one_way~{col}{one_way:>6.2f} ms{RESET}  |  "
+        f"rtt={col}{rtt_ms:>7.2f} ms{RESET}  |  "
         f"win({len(w_list)}): "
         f"min={w_min:.2f} max={w_max:.2f} avg={w_mean:.2f} σ={w_stdev:.2f} ms",
         flush=True,
@@ -138,51 +152,90 @@ def print_stats(rtt_ms: float) -> None:
 # ── Bar chart helper ───────────────────────────────────────────────
 BAR_BUCKETS = [0, 5, 10, 15, 20, 30, 50, 100, 200]
 
-def print_histogram() -> None:
-    with lock:
-        data = list(rtt_all)
+def _draw_histogram(title: str, data: list, color: str = CYAN, buckets: list | None = None) -> None:
+    """Print a single bar-chart histogram to stdout."""
     if not data:
+        cprint(BOLD, f"\n{title}")
+        print("  (no data)")
         return
-
-    counts = [0] * len(BAR_BUCKETS)
+    src = buckets if buckets is not None else BAR_BUCKETS
+    counts = [0] * len(src)
     for v in data:
-        for i in range(len(BAR_BUCKETS) - 1, -1, -1):
-            if v >= BAR_BUCKETS[i]:
+        for i in range(len(src) - 1, -1, -1):
+            if v >= src[i]:
                 counts[i] += 1
                 break
-
     total = len(data)
     bar_width = 40
-    cprint(BOLD, "\n── RTT histogram (one-way ≈ RTT÷2) ───────────────────")
-    for i, bucket in enumerate(BAR_BUCKETS):
+    cprint(BOLD, f"\n{title}")
+    for i, bucket in enumerate(src):
         label_lo = bucket
-        label_hi = BAR_BUCKETS[i + 1] if i + 1 < len(BAR_BUCKETS) else "∞"
-        pct  = counts[i] / total if total else 0
-        bar  = "█" * int(pct * bar_width)
-        print(f"  {label_lo:>4}–{str(label_hi):>4} ms │{CYAN}{bar:<{bar_width}}{RESET}│ {counts[i]:>4} ({pct*100:5.1f}%)")
+        label_hi = src[i + 1] if i + 1 < len(src) else "∞"
+        pct = counts[i] / total if total else 0
+        bar = "█" * int(pct * bar_width)
+        print(f"  {label_lo:>4}–{str(label_hi):>4} ms │{color}{bar:<{bar_width}}{RESET}│ {counts[i]:>4} ({pct*100:5.1f}%)")
 
-    p50  = statistics.median(data)
-    p95  = sorted(data)[int(0.95 * len(data)) - 1] if len(data) >= 20 else "n/a"
-    p99  = sorted(data)[int(0.99 * len(data)) - 1] if len(data) >= 100 else "n/a"
-    ow50 = p50 / 2 if isinstance(p50, (int, float)) else "n/a"
-    p95_s  = f"{p95:.2f}" if isinstance(p95, float) else p95
-    p99_s  = f"{p99:.2f}" if isinstance(p99, float) else p99
-    cprint(BOLD, f"\n  RTT  p50={p50:.2f} ms  p95={p95_s} ms  p99={p99_s} ms  (n={total})")
-    cprint(BOLD, f"  Est. one-way p50≈{ow50:.2f} ms\n")
 
-# ── TX command queue (Python → sender board) ──────────────────────
-# Other threads push  "INTERVAL 20\n"  style strings here;
-# read_sender drains and writes them to the serial port.
+def print_histogram() -> None:
+    with lock:
+        rtt  = list(rtt_all)
+        fwd  = list(gpio_fwd_all)
+        ret  = list(gpio_ret_all)
+        ab   = list(gpio_ab_all)
+        bc   = list(gpio_bc_all)
+        cb   = list(gpio_cb_all)
+        ba   = list(gpio_ba_all)
+    if not rtt:
+        return
+
+    # ─ RTT histogram
+    _draw_histogram("── RTT (round-trip) histogram ───────────────────────────────", rtt, CYAN)
+    p50  = statistics.median(rtt)
+    p95  = sorted(rtt)[int(0.95 * len(rtt)) - 1] if len(rtt) >= 20 else "n/a"
+    p99  = sorted(rtt)[int(0.99 * len(rtt)) - 1] if len(rtt) >= 100 else "n/a"
+    p95_s = f"{p95:.2f}" if isinstance(p95, float) else p95
+    p99_s = f"{p99:.2f}" if isinstance(p99, float) else p99
+    cprint(BOLD, f"\n  RTT  p50={p50:.2f} ms  p95={p95_s} ms  p99={p99_s} ms  (n={len(rtt)})")
+
+    # ─ GPIO fwd / ret histograms
+    if fwd:
+        _draw_histogram("── fwd A→C  (A→B + B→C) histogram ─────────────────────────", fwd, GREEN)
+        fwd_p50 = statistics.median(fwd)
+        fwd_p95 = sorted(fwd)[int(0.95 * len(fwd)) - 1] if len(fwd) >= 20 else "n/a"
+        fwd_p95_s = f"{fwd_p95:.2f}" if isinstance(fwd_p95, float) else fwd_p95
+        cprint(BOLD, f"\n  fwd(A→C)  p50={fwd_p50:.2f} ms  p95={fwd_p95_s} ms  (n={len(fwd)})")
+
+        _draw_histogram("── ret C→A  (C→B + B→A) histogram ─────────────────────────", ret, YELLOW)
+        ret_p50 = statistics.median(ret)
+        ret_p95 = sorted(ret)[int(0.95 * len(ret)) - 1] if len(ret) >= 20 else "n/a"
+        ret_p95_s = f"{ret_p95:.2f}" if isinstance(ret_p95, float) else ret_p95
+        cprint(BOLD, f"\n  ret(C→A)  p50={ret_p50:.2f} ms  p95={ret_p95_s} ms  (n={len(ret)})")
+
+        # per-hop breakdown
+        def _p50(d): return statistics.median(d)
+        def _p95(d): return sorted(d)[int(0.95 * len(d)) - 1] if len(d) >= 20 else float('nan')
+        cprint(BOLD, f"\n  GPIO per-hop p50 (n={len(ab)} samples):")
+        print(f"    A→B  p50={_p50(ab):.2f} ms  p95={_p95(ab):.2f} ms  min={min(ab):.2f} max={max(ab):.2f}")
+        print(f"    B→C  p50={_p50(bc):.2f} ms  p95={_p95(bc):.2f} ms  min={min(bc):.2f} max={max(bc):.2f}")
+        print(f"    C→B  p50={_p50(cb):.2f} ms  p95={_p95(cb):.2f} ms  min={min(cb):.2f} max={max(cb):.2f}")
+        print(f"    B→A  p50={_p50(ba):.2f} ms  p95={_p95(ba):.2f} ms  min={min(ba):.2f} max={max(ba):.2f}")
+    print()
+
+# ── Command queues (Python → boards) ─────────────────────────────
+# tx_cmd_queue  → sender serial port  (A-B link CI owner)
+# rl_cmd_queue  → relay  serial port  (B-C link CI owner)
 tx_cmd_queue: queue.Queue = queue.Queue()
+rl_cmd_queue: queue.Queue = queue.Queue()
 
 
 def send_interval(units: int) -> None:
-    """Validate and enqueue an INTERVAL command for the sender board."""
+    """Validate and enqueue an INTERVAL command for BOTH sender and relay."""
     if units < 6 or units > 3200:
         cprint(RED, f"  {units} out of range (6\u20133200 BLE units, 1 unit = 1.25 ms)")
         return
     cmd = f"INTERVAL {units}\n"
     tx_cmd_queue.put(cmd)
+    rl_cmd_queue.put(cmd)
     cprint(CYAN, f"  \u2192 queued: {cmd.strip()}  ({units * 1.25:.2f} ms)")
 
 
@@ -209,13 +262,29 @@ def read_receiver(port: str, baud: int) -> None:
             cprint(RED, f"[RX port] {e} — retrying in 2 s")
             time.sleep(2)
 
-def read_relay(port: str, baud: int) -> None:
+def read_relay(port: str, baud: int, initial_interval_units: int | None) -> None:
     cprint(CYAN, f"[RL port] opening {port} @ {baud}")
     while True:
         try:
-            with serial.Serial(port, baud, timeout=1) as ser:
+            with serial.Serial(port, baud, timeout=0.1) as ser:
                 cprint(GREEN, f"[RL port] {port} open")
+
+                # Send initial B-C interval right after port opens
+                if initial_interval_units is not None:
+                    cmd = f"INTERVAL {initial_interval_units}\n"
+                    ser.write(cmd.encode())
+                    cprint(CYAN, f"  → sent relay initial: {cmd.strip()}")
+
                 while True:
+                    # Drain queued interval commands
+                    while not rl_cmd_queue.empty():
+                        try:
+                            cmd = rl_cmd_queue.get_nowait()
+                            ser.write(cmd.encode())
+                            cprint(CYAN, f"  → relay: {cmd.strip()}")
+                        except queue.Empty:
+                            break
+
                     raw = ser.readline()
                     if not raw:
                         continue
@@ -276,6 +345,31 @@ def read_sender(port: str, baud: int, initial_interval_units: int | None) -> Non
                             flush=True,
                         )
                         continue
+                    m_gpio = RE_GPIO.search(line)
+                    if m_gpio:
+                        seq  = int(m_gpio.group(1))
+                        ab   = float(m_gpio.group(2))
+                        bc   = float(m_gpio.group(3))
+                        cb   = float(m_gpio.group(4))
+                        ba   = float(m_gpio.group(5))
+                        fwd  = ab + bc
+                        ret  = cb + ba
+                        with lock:
+                            gpio_ab_all.append(ab)
+                            gpio_bc_all.append(bc)
+                            gpio_cb_all.append(cb)
+                            gpio_ba_all.append(ba)
+                            gpio_fwd_all.append(fwd)
+                            gpio_ret_all.append(ret)
+                        print(
+                            f"  {CYAN}GPIO #{seq:04d}{RESET}"
+                            f"  fwd(A→C)={GREEN}{fwd:.2f}{RESET} ms"
+                            f"  ret(C→A)={GREEN}{ret:.2f}{RESET} ms"
+                            f"  {DIM}|{RESET}"
+                            f"  A→B={ab:.2f}  B→C={bc:.2f}  C→B={cb:.2f}  B→A={ba:.2f} ms",
+                            flush=True,
+                        )
+                        continue
                     if line:
                         print(f"  {DIM}TX>{RESET} {line}", flush=True)
                     # RTT is logged by the sender board
@@ -330,8 +424,8 @@ def main():
     parser.add_argument("--tx",       default=default_tx,    help=f"Sender serial port   (auto-detected: {default_tx})")
     parser.add_argument("--rx",       default=default_rx,    help=f"Receiver serial port (auto-detected: {default_rx})")
     parser.add_argument("--relay",    default=default_relay, help=f"Relay board serial port (auto-detected: {default_relay})")
-    parser.add_argument("--baud",     default=115200, type=int)
-    parser.add_argument("--window",   default=50,     type=int,
+    parser.add_argument("--baud",     default=BAUD_DEFAULT, type=int)
+    parser.add_argument("--window",   default=DEFAULT_WINDOW,     type=int,
                         help="Rolling window size for stats (default 50)")
     parser.add_argument("--interval", default=None,   type=int,
                         metavar="UNITS",
@@ -374,7 +468,8 @@ def main():
     t_stdin.start()
 
     if args.relay:
-        t_relay = threading.Thread(target=read_relay, args=(args.relay, args.baud),
+        t_relay = threading.Thread(target=read_relay,
+                                   args=(args.relay, args.baud, args.interval),
                                    daemon=True)
         t_relay.start()
 

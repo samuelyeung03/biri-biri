@@ -22,8 +22,14 @@
 #include <zephyr/bluetooth/services/nus.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/console/console.h>
+#include <zephyr/drivers/gpio.h>
 #include <string.h>
 #include <stdio.h>
+
+/* GPIO one-way timing outputs (both on Port 1) */
+#define GPIO_B_FWD_PIN  11   /* pulse HIGH when PING arrives from A → wire to Sender P1.11 */
+#define GPIO_B_RET_PIN  12   /* pulse HIGH when echo arrives from C → wire to Sender P1.12 */
+static const struct device *gpio1_dev;
 
 #define TARGET_NAME  "LatencyRX"   /* downstream receiver */
 
@@ -45,6 +51,11 @@ static bool            dn_ready = false;  /* C discovered + subscribed */
 static void nus_received(struct bt_conn *conn,
 			 const void *data, uint16_t len, void *ctx)
 {
+	/* Pulse B_FWD: Sender timestamps rising edge as A→B arrival */
+	if (gpio1_dev) {
+		gpio_pin_set(gpio1_dev, GPIO_B_FWD_PIN, 1);
+	}
+
 	int64_t t_rx = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
 
 	ARG_UNUSED(conn); ARG_UNUSED(ctx);
@@ -74,6 +85,9 @@ static void nus_received(struct bt_conn *conn,
 
 	int err = bt_gatt_write_without_response(conn_dn, dn_nus_rx_handle,
 						  buf, total, false);
+	if (gpio1_dev) {
+		gpio_pin_set(gpio1_dev, GPIO_B_FWD_PIN, 0);
+	}
 	if (err && err != -ENOTCONN && err != -ENOMEM) {
 		printk("relay->C write failed: %d\n", err);
 	}
@@ -97,6 +111,11 @@ static uint8_t on_notify_from_c(struct bt_conn *conn,
 {
 	if (!data) {
 		return BT_GATT_ITER_STOP;
+	}
+
+	/* Pulse B_RET: Sender timestamps rising edge as C→B arrival */
+	if (gpio1_dev) {
+		gpio_pin_set(gpio1_dev, GPIO_B_RET_PIN, 1);
 	}
 
 	int64_t t_rx = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
@@ -123,6 +142,9 @@ static uint8_t on_notify_from_c(struct bt_conn *conn,
 
 	if (conn_up) {
 		bt_nus_send(conn_up, buf, total);
+	}
+	if (gpio1_dev) {
+		gpio_pin_set(gpio1_dev, GPIO_B_RET_PIN, 0);
 	}
 	return BT_GATT_ITER_CONTINUE;
 }
@@ -371,9 +393,18 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	}
 }
 
+static void on_phy_updated(struct bt_conn *conn,
+			   struct bt_conn_le_phy_info *info)
+{
+	printk("PHY updated: TX=%s RX=%s\n",
+	       info->tx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M",
+	       info->rx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M");
+}
+
 BT_CONN_CB_DEFINE(conn_cb) = {
 	.connected    = on_connected,
 	.disconnected = on_disconnected,
+	.le_phy_updated = on_phy_updated,
 };
 
 /* ── Interval update ─────────────────────────────────────────────── */
@@ -467,6 +498,18 @@ int main(void)
 	if (err) {
 		printk("bt_enable failed: %d\n", err);
 		return err;
+	}
+
+	/* GPIO one-way timing init — P1.11 (B_FWD) and P1.12 (B_RET) outputs */
+	gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
+	if (!device_is_ready(gpio1_dev)) {
+		printk("gpio1 not ready — GPIO timing disabled\n");
+		gpio1_dev = NULL;
+	} else {
+		gpio_pin_configure(gpio1_dev, GPIO_B_FWD_PIN, GPIO_OUTPUT_LOW);
+		gpio_pin_configure(gpio1_dev, GPIO_B_RET_PIN, GPIO_OUTPUT_LOW);
+		printk("GPIO timing: P1.%d (B_FWD) P1.%d (B_RET) ready\n",
+		       GPIO_B_FWD_PIN, GPIO_B_RET_PIN);
 	}
 
 	start_adv();

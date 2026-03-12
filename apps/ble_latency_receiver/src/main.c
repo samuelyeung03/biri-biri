@@ -12,8 +12,13 @@
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/services/nus.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/drivers/gpio.h>
 #include <string.h>
 #include <stdio.h>
+
+/* GPIO one-way timing: pulse HIGH when PING arrives, lets Sender timestamp it */
+#define GPIO_C_RX_PIN  14   /* P1.14 (LED 3) → wire to Sender P1.14 */
+static const struct device *gpio1_dev;
 
 #define DEVICE_NAME     CONFIG_BT_DEVICE_NAME
 #define DEVICE_NAME_LEN (sizeof(DEVICE_NAME) - 1)
@@ -48,6 +53,11 @@ static void nus_received(struct bt_conn *conn,
 			 const void *data, uint16_t len,
 			 void *ctx)
 {
+	/* Pulse C_RX pin so Sender can timestamp arrival of this PING at C */
+	if (gpio1_dev) {
+		gpio_pin_set(gpio1_dev, GPIO_C_RX_PIN, 1);
+	}
+
 	int64_t t_rx = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
 
 	char tmp[12];
@@ -70,6 +80,10 @@ static void nus_received(struct bt_conn *conn,
 	uint16_t total = n + (uint16_t)((added > 0) ? added : 0);
 
 	int err = bt_nus_send(conn, buf, total);
+
+	if (gpio1_dev) {
+		gpio_pin_set(gpio1_dev, GPIO_C_RX_PIN, 0);
+	}
 
 	if (err && err != -ENOTCONN) {
 		printk("echo err=%d\n", err);
@@ -99,9 +113,18 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	k_work_schedule(&adv_start_work, K_MSEC(200));
 }
 
+static void on_phy_updated(struct bt_conn *conn,
+			   struct bt_conn_le_phy_info *info)
+{
+	printk("PHY updated: TX=%s RX=%s\n",
+	       info->tx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M",
+	       info->rx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M");
+}
+
 BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected    = on_connected,
 	.disconnected = on_disconnected,
+	.le_phy_updated = on_phy_updated,
 };
 
 /* ── Main ────────────────────────────────────────────────────────── */
@@ -123,6 +146,16 @@ int main(void)
 	if (err) {
 		printk("bt_enable failed: %d\n", err);
 		return err;
+	}
+
+	/* GPIO one-way timing init — P2.10 output for C_RX pulse */
+	gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
+	if (!device_is_ready(gpio1_dev)) {
+		printk("gpio1 not ready — GPIO timing disabled\n");
+		gpio1_dev = NULL;
+	} else {
+		gpio_pin_configure(gpio1_dev, GPIO_C_RX_PIN, GPIO_OUTPUT_LOW);
+		printk("GPIO timing: P1.%d (C_RX) ready\n", GPIO_C_RX_PIN);
 	}
 
 	err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1,

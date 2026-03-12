@@ -20,11 +20,21 @@ import argparse
 import subprocess
 import sys
 import os
+import configparser
 from pathlib import Path
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parent.parent.parent
 WORKSPACE = REPO_ROOT / "workspaces" / "nrf54l15dk"
 VENV_ACTIVATE = WORKSPACE.parent / "rpi5" / ".venv" / "bin" / "activate"
+
+# ── Load shared config ────────────────────────────────────────────
+_CFG_PATH = Path(__file__).resolve().parent / "config.ini"
+_cfg = configparser.ConfigParser()
+_cfg.read(_CFG_PATH)
+
+_SNR_SENDER   = _cfg["boards"]["snr_sender"]
+_SNR_RECEIVER = _cfg["boards"]["snr_receiver"]
+_SNR_RELAY    = _cfg["boards"]["snr_relay"]
 
 BOARD = "nrf54l15dk/nrf54l15/cpuapp"
 
@@ -32,21 +42,19 @@ TARGETS = {
     "receiver": {
         "app": "apps/ble_latency_receiver",
         "build_dir": "build/ble_latency_receiver",
-        #"snr": "001057794629",
-        "snr": "001057724941",
+        "snr": _SNR_RECEIVER,
         "console": "/dev/ttyACM1",
     },
     "sender": {
         "app": "apps/ble_latency_sender",
         "build_dir": "build/ble_latency_sender",
-        "snr": "001057706854",
+        "snr": _SNR_SENDER,
         "console": "/dev/ttyACM3",
     },
     "relay": {
         "app": "apps/ble_latency_relay",
         "build_dir": "build/ble_latency_relay",
-        #"snr": "001057724941",
-        "snr": "001057794629",
+        "snr": _SNR_RELAY,
         "console": "/dev/ttyACM6",
     },
 }
