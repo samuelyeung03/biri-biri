@@ -1,0 +1,11 @@
+/ {
+	chosen {
+		zephyr,bt-c2h-uart = &uart30;
+	};
+};
+
+&uart30 {
+	status = "okay";
+	current-speed = <115200>;
+	/delete-property/ hw-flow-control;
+};

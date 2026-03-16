@@ -1,4 +1,5 @@
-&uart10 {
+&rp1_uart0 {
 	status = "okay";
-	current-speed = <230400>;
+	current-speed = <115200>;
+	/delete-property/ hw-flow-control;
 };
