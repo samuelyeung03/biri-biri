@@ -18,14 +18,18 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/sys/atomic.h>
+#include <zephyr/drivers/timer/nrf_grtc_timer.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <zephyr/console/console.h>
 #include <zephyr/random/random.h>
+#include <bluetooth/hci_vs_sdc.h>
 
 /* GPIO one-way timing inputs */
 #define PIN_B_FWD  11   /* Relay → Sender:   P1.11 (gpio1) — PING arrived at B from A */
@@ -54,8 +58,14 @@ static bool            nus_ready;       /* RX handle found + TX subscribed */
 static uint32_t        ping_count;
 static uint32_t        rtt_count;
 
+/* Controller-wait tracing: packet seq waiting for next conn event callback. */
+static atomic_t        pending_conn_event_seq;
+static uint16_t        active_conn_handle = 0xFFFF;
+
 /* Connection interval — BLE unit = 1.25 ms; 0 = use stack default */
 static uint16_t pending_interval_units;
+
+static bool on_vs_evt(struct net_buf_simple *buf);
 
 /* 1 unit = 1.25 ms = 5/4 ms.  Use quarter-ms arithmetic for lossless display.
  *   int_ms  = units * 5 / 4
@@ -402,6 +412,8 @@ static void start_nus_discovery(struct bt_conn *conn)
 
 static void on_connected(struct bt_conn *conn, uint8_t err)
 {
+	uint16_t conn_handle;
+
 	if (err) {
 		printk("Connection failed: 0x%02x\n", err);
 		bt_conn_unref(default_conn);
@@ -414,6 +426,10 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 
 	/* Request 2M PHY for lower on-air time */
 	bt_conn_le_phy_update(conn, BT_CONN_LE_PHY_PARAM_2M);
+
+	if (!bt_hci_get_conn_handle(conn, &conn_handle)) {
+		active_conn_handle = conn_handle;
+	}
 
 	if (pending_interval_units != 0) {
 		apply_interval(pending_interval_units);
@@ -440,6 +456,8 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	nus_ready     = false;
 	ping_count    = 0;
 	rtt_count     = 0;
+	atomic_set(&pending_conn_event_seq, 0);
+	active_conn_handle = 0xFFFF;
 
 	k_work_submit(&rescan_work);
 }
@@ -450,6 +468,48 @@ static void on_phy_updated(struct bt_conn *conn,
 	printk("PHY updated: TX=%s RX=%s\n",
 	       info->tx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M",
 	       info->rx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M");
+}
+
+static uint64_t controller_to_sys_us(uint64_t controller_us)
+{
+	return controller_us - z_nrf_grtc_timer_startup_value_get();
+}
+
+static bool on_vs_evt(struct net_buf_simple *buf)
+{
+	uint8_t *subevent_code;
+	sdc_hci_subevent_vs_conn_anchor_point_update_report_t *evt = NULL;
+	uint32_t seq;
+	uint64_t sys_anchor_us;
+
+	subevent_code = net_buf_simple_pull_mem(buf, sizeof(*subevent_code));
+
+	if (*subevent_code != SDC_HCI_SUBEVENT_VS_CONN_ANCHOR_POINT_UPDATE_REPORT) {
+		return false;
+	}
+
+	evt = (void *)buf->data;
+	if (!evt) {
+		return false;
+	}
+
+	if (evt->conn_handle != active_conn_handle) {
+		return true;
+	}
+
+	seq = (uint32_t)atomic_get(&pending_conn_event_seq);
+	if (seq == 0U) {
+		return true;
+	}
+
+	if (!atomic_cas(&pending_conn_event_seq, (atomic_val_t)seq, 0)) {
+		return true;
+	}
+
+	sys_anchor_us = controller_to_sys_us(evt->anchor_point_us);
+	printk("SCE %u %llu\n", seq, sys_anchor_us);
+
+	return true;
 }
 
 BT_CONN_CB_DEFINE(conn_callbacks) = {
@@ -479,6 +539,22 @@ int main(void)
 	if (err) {
 		printk("bt_enable failed: %d\n", err);
 		return err;
+	}
+
+	err = bt_hci_register_vnd_evt_cb(on_vs_evt);
+	if (err) {
+		printk("VS evt cb register failed: %d\n", err);
+	}
+
+	if (!err) {
+		sdc_hci_cmd_vs_conn_anchor_point_update_event_report_enable_t enable_params = {
+			.enable = true,
+		};
+
+		err = hci_vs_sdc_conn_anchor_point_update_event_report_enable(&enable_params);
+		if (err) {
+			printk("anchor report enable failed: %d\n", err);
+		}
 	}
 	/* ── GPIO one-way timing init ─────────────────────────────── */
 	gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
@@ -536,6 +612,9 @@ int main(void)
 		err = bt_gatt_write_without_response(
 			default_conn, nus_rx_handle,
 			msg, (uint16_t)strlen(msg), false);
+		if (!err) {
+			atomic_set(&pending_conn_event_seq, (atomic_val_t)n);
+		}
 
 		if (err && err != -ENOTCONN && err != -ENOMEM) {
 			printk("write failed: %d\n", err);

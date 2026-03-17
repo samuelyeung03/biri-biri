@@ -18,11 +18,15 @@
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
 #include <zephyr/bluetooth/gatt.h>
+#include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/uuid.h>
 #include <zephyr/bluetooth/services/nus.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/console/console.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/timer/nrf_grtc_timer.h>
+#include <bluetooth/hci_vs_sdc.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -45,6 +49,58 @@ static struct bt_conn *conn_up = NULL;  /* upstream:   A → relay (peripheral) 
 static struct bt_conn *conn_dn = NULL;  /* downstream: relay → C (central)    */
 static uint16_t        dn_nus_rx_handle = 0;
 static bool            dn_ready = false;  /* C discovered + subscribed */
+
+/* Relay-side controller wait tracing for both links.
+ * - SCED: B->C (downstream central link)
+ * - SCEU: B->A (upstream peripheral link)
+ */
+static atomic_t pending_dn_seq;
+static atomic_t pending_up_seq;
+static uint16_t up_conn_handle = 0xFFFF;
+static uint16_t dn_conn_handle = 0xFFFF;
+
+static uint64_t controller_to_sys_us(uint64_t controller_us)
+{
+	return controller_us - z_nrf_grtc_timer_startup_value_get();
+}
+
+static bool on_vs_evt(struct net_buf_simple *buf)
+{
+	uint8_t *subevent_code;
+	sdc_hci_subevent_vs_conn_anchor_point_update_report_t *evt = NULL;
+	uint32_t seq;
+	uint64_t sys_anchor_us;
+
+	subevent_code = net_buf_simple_pull_mem(buf, sizeof(*subevent_code));
+	if (*subevent_code != SDC_HCI_SUBEVENT_VS_CONN_ANCHOR_POINT_UPDATE_REPORT) {
+		return false;
+	}
+
+	evt = (void *)buf->data;
+	if (!evt) {
+		return false;
+	}
+
+	sys_anchor_us = controller_to_sys_us(evt->anchor_point_us);
+
+	if (evt->conn_handle == dn_conn_handle) {
+		seq = (uint32_t)atomic_get(&pending_dn_seq);
+		if (seq != 0U && atomic_cas(&pending_dn_seq, (atomic_val_t)seq, 0)) {
+			printk("SCED %u %llu\n", seq, sys_anchor_us);
+		}
+		return true;
+	}
+
+	if (evt->conn_handle == up_conn_handle) {
+		seq = (uint32_t)atomic_get(&pending_up_seq);
+		if (seq != 0U && atomic_cas(&pending_up_seq, (atomic_val_t)seq, 0)) {
+			printk("SCEU %u %llu\n", seq, sys_anchor_us);
+		}
+		return true;
+	}
+
+	return true;
+}
 
 /* ── Upstream NUS (peripheral side) ─────────────────────────────── */
 /* Called when Sender-A writes a PING to our NUS RX characteristic. */
@@ -85,6 +141,10 @@ static void nus_received(struct bt_conn *conn,
 
 	int err = bt_gatt_write_without_response(conn_dn, dn_nus_rx_handle,
 						  buf, total, false);
+	if (!err) {
+		printk("SQTD %u %lld\n", seq, t_tx);
+		atomic_set(&pending_dn_seq, (atomic_val_t)seq);
+	}
 	if (gpio1_dev) {
 		gpio_pin_set(gpio1_dev, GPIO_B_FWD_PIN, 0);
 	}
@@ -141,7 +201,11 @@ static uint8_t on_notify_from_c(struct bt_conn *conn,
 	uint16_t total = n + (uint16_t)((added > 0) ? added : 0);
 
 	if (conn_up) {
-		bt_nus_send(conn_up, buf, total);
+		int uerr = bt_nus_send(conn_up, buf, total);
+		if (!uerr) {
+			printk("SQTU %u %lld\n", seq, t_tx);
+			atomic_set(&pending_up_seq, (atomic_val_t)seq);
+		}
 	}
 	if (gpio1_dev) {
 		gpio_pin_set(gpio1_dev, GPIO_B_RET_PIN, 0);
@@ -335,6 +399,7 @@ static void rescan_work_fn(struct k_work *work)
 static void on_connected(struct bt_conn *conn, uint8_t err)
 {
 	struct bt_conn_info info;
+	uint16_t conn_handle;
 
 	bt_conn_get_info(conn, &info);
 
@@ -353,11 +418,17 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 	if (info.role == BT_CONN_ROLE_PERIPHERAL) {
 		/* Sender-A connected to us */
 		conn_up = bt_conn_ref(conn);
+		if (!bt_hci_get_conn_handle(conn, &conn_handle)) {
+			up_conn_handle = conn_handle;
+		}
 		printk("=== Sender-A connected (upstream) ===\n");
 		/* Request 2M PHY on the A↔B link */
 		bt_conn_le_phy_update(conn, BT_CONN_LE_PHY_PARAM_2M);
 	} else {
 		/* We connected to Receiver-C (already at interval=6 from create) */
+		if (!bt_hci_get_conn_handle(conn, &conn_handle)) {
+			dn_conn_handle = conn_handle;
+		}
 		printk("=== Connected to Receiver-C (downstream) ===\n");
 		/* Request 2M PHY on the B↔C link */
 		bt_conn_le_phy_update(conn, BT_CONN_LE_PHY_PARAM_2M);
@@ -382,11 +453,15 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 		printk("Sender-A disconnected (0x%02x) — re-advertising\n", reason);
 		bt_conn_unref(conn_up);
 		conn_up = NULL;
+		up_conn_handle = 0xFFFF;
+		atomic_set(&pending_up_seq, 0);
 		k_work_reschedule(&adv_work, K_MSEC(200));
 	} else {
 		printk("Receiver-C disconnected (0x%02x) — rescanning\n", reason);
 		bt_conn_unref(conn_dn);
 		conn_dn         = NULL;
+		dn_conn_handle  = 0xFFFF;
+		atomic_set(&pending_dn_seq, 0);
 		dn_nus_rx_handle = 0;
 		dn_ready        = false;
 		k_work_submit(&rescan_work_item);
@@ -498,6 +573,22 @@ int main(void)
 	if (err) {
 		printk("bt_enable failed: %d\n", err);
 		return err;
+	}
+
+	err = bt_hci_register_vnd_evt_cb(on_vs_evt);
+	if (err) {
+		printk("VS evt cb register failed: %d\n", err);
+	}
+
+	if (!err) {
+		sdc_hci_cmd_vs_conn_anchor_point_update_event_report_enable_t enable_params = {
+			.enable = true,
+		};
+
+		err = hci_vs_sdc_conn_anchor_point_update_event_report_enable(&enable_params);
+		if (err) {
+			printk("anchor report enable failed: %d\n", err);
+		}
 	}
 
 	/* GPIO one-way timing init — P1.11 (B_FWD) and P1.12 (B_RET) outputs */

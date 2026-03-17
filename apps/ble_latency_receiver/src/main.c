@@ -10,9 +10,13 @@
 #include <zephyr/kernel.h>
 #include <zephyr/bluetooth/bluetooth.h>
 #include <zephyr/bluetooth/conn.h>
+#include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/services/nus.h>
 #include <zephyr/sys/printk.h>
+#include <zephyr/sys/atomic.h>
 #include <zephyr/drivers/gpio.h>
+#include <zephyr/drivers/timer/nrf_grtc_timer.h>
+#include <bluetooth/hci_vs_sdc.h>
 #include <string.h>
 #include <stdio.h>
 
@@ -27,6 +31,57 @@ static const struct bt_data ad[] = {
 	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
 	BT_DATA(BT_DATA_NAME_COMPLETE, DEVICE_NAME, DEVICE_NAME_LEN),
 };
+
+/* Receiver-side controller wait tracing for C->B link. */
+static atomic_t pending_seq;
+static uint16_t active_conn_handle = 0xFFFF;
+static uint64_t pending_submit_us;
+
+static uint64_t controller_to_sys_us(uint64_t controller_us)
+{
+	return controller_us - z_nrf_grtc_timer_startup_value_get();
+}
+
+static bool on_vs_evt(struct net_buf_simple *buf)
+{
+	uint8_t *subevent_code;
+	sdc_hci_subevent_vs_conn_anchor_point_update_report_t *evt = NULL;
+	uint32_t seq;
+	uint64_t sys_anchor_us;
+
+	subevent_code = net_buf_simple_pull_mem(buf, sizeof(*subevent_code));
+	if (*subevent_code != SDC_HCI_SUBEVENT_VS_CONN_ANCHOR_POINT_UPDATE_REPORT) {
+		return false;
+	}
+
+	evt = (void *)buf->data;
+	if (!evt) {
+		return false;
+	}
+
+	if (evt->conn_handle != active_conn_handle) {
+		return true;
+	}
+
+	sys_anchor_us = controller_to_sys_us(evt->anchor_point_us);
+
+	seq = (uint32_t)atomic_get(&pending_seq);
+	if (seq == 0U) {
+		return true;
+	}
+
+	/* Ignore current-event anchors; we need the next anchor after submit. */
+	if (sys_anchor_us <= pending_submit_us) {
+		return true;
+	}
+
+	if (!atomic_cas(&pending_seq, (atomic_val_t)seq, 0)) {
+		return true;
+	}
+
+	printk("SCEC %u %llu\n", seq, sys_anchor_us);
+	return true;
+}
 
 /* ── Deferred advertising restart ───────────────────────────────── */
 
@@ -80,6 +135,11 @@ static void nus_received(struct bt_conn *conn,
 	uint16_t total = n + (uint16_t)((added > 0) ? added : 0);
 
 	int err = bt_nus_send(conn, buf, total);
+	if (!err) {
+		pending_submit_us = (uint64_t)t_tx;
+		printk("SQTC %u %lld\n", seq, t_tx);
+		atomic_set(&pending_seq, (atomic_val_t)seq);
+	}
 
 	if (gpio1_dev) {
 		gpio_pin_set(gpio1_dev, GPIO_C_RX_PIN, 0);
@@ -98,9 +158,15 @@ static struct bt_nus_cb nus_cb = {
 
 static void on_connected(struct bt_conn *conn, uint8_t err)
 {
+	uint16_t conn_handle;
+
 	if (err) {
 		printk("Connection error: 0x%02x\n", err);
 		return;
+	}
+
+	if (!bt_hci_get_conn_handle(conn, &conn_handle)) {
+		active_conn_handle = conn_handle;
 	}
 	printk("=== Sender connected ===\n");
 }
@@ -108,6 +174,9 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 {
 	printk("Disconnected (reason=0x%02x) — scheduling re-advertise\n", reason);
+	active_conn_handle = 0xFFFF;
+	atomic_set(&pending_seq, 0);
+	pending_submit_us = 0;
 	/* Defer restart: give the BT stack 200 ms to fully release the
 	 * advertising set that was consumed when the connection formed. */
 	k_work_schedule(&adv_start_work, K_MSEC(200));
@@ -146,6 +215,22 @@ int main(void)
 	if (err) {
 		printk("bt_enable failed: %d\n", err);
 		return err;
+	}
+
+	err = bt_hci_register_vnd_evt_cb(on_vs_evt);
+	if (err) {
+		printk("VS evt cb register failed: %d\n", err);
+	}
+
+	if (!err) {
+		sdc_hci_cmd_vs_conn_anchor_point_update_event_report_enable_t enable_params = {
+			.enable = true,
+		};
+
+		err = hci_vs_sdc_conn_anchor_point_update_event_report_enable(&enable_params);
+		if (err) {
+			printk("anchor report enable failed: %d\n", err);
+		}
 	}
 
 	/* GPIO one-way timing init — P2.10 output for C_RX pulse */

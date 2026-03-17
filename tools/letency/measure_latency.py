@@ -102,6 +102,12 @@ RE_BRK = re.compile(r'\[BRK #(\d+)\] sched\+air=([\d.]+) ms\s+B_fwd=(\d+) us\s+C
 RE_GPIO = re.compile(
     r'\[GPIO #(\d+)\]\s+A->B=(-?[\d.]+)\s+B->C=(-?[\d.]+)\s+C->B=(-?[\d.]+)\s+B->A=(-?[\d.]+) ms'
 )
+RE_STACKQ_ENQ = re.compile(r'(?:\[STACKQ ENQ\]\s+seq=(\d+)\s+t_us=(\d+)|\bSQE\s+(\d+)\s+(\d+))')
+RE_STACKQ_ATTQ = re.compile(r'\bSQA\s+(\d+)\s+(\d+)')
+RE_STACKQ_ATTX = re.compile(r'\bSQX\s+(\d+)\s+(\d+)')
+RE_STACKQ_CONQ = re.compile(r'\bSQC\s+(\d+)\s+(\d+)')
+RE_STACKQ_TX0 = re.compile(r'(?:\[STACKQ TX0\]\s+seq=(\d+)\s+t_us=(\d+)|\bSQT\s+(\d+)\s+(\d+))')
+RE_INTERVAL_UNITS = re.compile(r'INTERVAL_(?:UPDATE|PENDING)\s+[\d.]+\s+ms\s+\(units=(\d+)\)')
 # Relay logs: [B FWD #NNNN] and [B RET #NNNN]
 RE_B_FWD = re.compile(r'\[B FWD #(\d+)\]')
 RE_B_RET = re.compile(r'\[B RET #(\d+)\]')
@@ -120,6 +126,48 @@ gpio_cb_all  : list[float] = []
 gpio_ba_all  : list[float] = []
 gpio_fwd_all : list[float] = []  # real forward A→C (A→B + B→C)
 gpio_ret_all : list[float] = []  # real return  C→A (C→B + B→A)
+
+# Driver-level measured queue delay: GATT enqueue -> conn.c TX submit
+stackq_tx_all  : list[float] = []  # sender board (TX port)
+stackq_rl_all  : list[float] = []  # relay board (RL port)
+stackq_pending = {
+    "TX": {},  # seq -> dict(E/A/X/C/T timestamps in us)
+    "RL": {},
+}
+stackq_parts = {
+    "TX": {
+        "e2a": [],  # gatt enqueue -> att queue-in
+        "a2x": [],  # att queue wait
+        "x2c": [],  # conn queue wait after att send attempt
+        "c2t": [],  # conn dequeue -> tx-submit
+    },
+    "RL": {
+        "e2a": [],
+        "a2x": [],
+        "x2c": [],
+        "c2t": [],
+    },
+}
+stackq_phase_enq = {
+    "TX": [],  # enqueue phase (% of connection interval)
+    "RL": [],
+}
+stackq_phase_tx0 = {
+    "TX": [],  # tx-submit phase (% of connection interval)
+    "RL": [],
+}
+
+# Current CI in BLE units (1 unit = 1250 us). Used for phase analysis.
+current_interval_units: int | None = None
+
+
+def _phase_pct(t_us: int, units: int | None) -> float | None:
+    if units is None:
+        return None
+    ci_us = units * 1250
+    if ci_us <= 0:
+        return None
+    return (100.0 * (t_us % ci_us)) / ci_us
 
 # ── Stats printer ─────────────────────────────────────────────────
 def print_stats(rtt_ms: float) -> None:
@@ -152,7 +200,8 @@ def print_stats(rtt_ms: float) -> None:
 # ── Bar chart helper ───────────────────────────────────────────────
 BAR_BUCKETS = [0, 5, 10, 15, 20, 30, 50, 100, 200]
 
-def _draw_histogram(title: str, data: list, color: str = CYAN, buckets: list | None = None) -> None:
+def _draw_histogram(title: str, data: list, color: str = CYAN,
+                    buckets: list | None = None, unit: str = "ms") -> None:
     """Print a single bar-chart histogram to stdout."""
     if not data:
         cprint(BOLD, f"\n{title}")
@@ -173,7 +222,18 @@ def _draw_histogram(title: str, data: list, color: str = CYAN, buckets: list | N
         label_hi = src[i + 1] if i + 1 < len(src) else "∞"
         pct = counts[i] / total if total else 0
         bar = "█" * int(pct * bar_width)
-        print(f"  {label_lo:>4}–{str(label_hi):>4} ms │{color}{bar:<{bar_width}}{RESET}│ {counts[i]:>4} ({pct*100:5.1f}%)")
+        print(f"  {label_lo:>4}–{str(label_hi):>4} {unit} │{color}{bar:<{bar_width}}{RESET}│ {counts[i]:>4} ({pct*100:5.1f}%)")
+
+
+def process_interval_line(line: str) -> bool:
+    m = RE_INTERVAL_UNITS.search(line)
+    if not m:
+        return False
+    units = int(m.group(1))
+    global current_interval_units
+    with lock:
+        current_interval_units = units
+    return True
 
 
 def print_histogram() -> None:
@@ -185,10 +245,17 @@ def print_histogram() -> None:
         bc   = list(gpio_bc_all)
         cb   = list(gpio_cb_all)
         ba   = list(gpio_ba_all)
+        sqtx = list(stackq_tx_all)
+        sqrl = list(stackq_rl_all)
+        ptx = {k: list(v) for k, v in stackq_parts["TX"].items()}
+        prl = {k: list(v) for k, v in stackq_parts["RL"].items()}
+        ph_tx_enq = list(stackq_phase_enq["TX"])
+        ph_tx_tx0 = list(stackq_phase_tx0["TX"])
+        ph_rl_enq = list(stackq_phase_enq["RL"])
+        ph_rl_tx0 = list(stackq_phase_tx0["RL"])
     if not rtt:
         return
 
-    # ─ RTT histogram
     _draw_histogram("── RTT (round-trip) histogram ───────────────────────────────", rtt, CYAN)
     p50  = statistics.median(rtt)
     p95  = sorted(rtt)[int(0.95 * len(rtt)) - 1] if len(rtt) >= 20 else "n/a"
@@ -197,7 +264,6 @@ def print_histogram() -> None:
     p99_s = f"{p99:.2f}" if isinstance(p99, float) else p99
     cprint(BOLD, f"\n  RTT  p50={p50:.2f} ms  p95={p95_s} ms  p99={p99_s} ms  (n={len(rtt)})")
 
-    # ─ GPIO fwd / ret histograms
     if fwd:
         _draw_histogram("── fwd A→C  (A→B + B→C) histogram ─────────────────────────", fwd, GREEN)
         fwd_p50 = statistics.median(fwd)
@@ -211,7 +277,6 @@ def print_histogram() -> None:
         ret_p95_s = f"{ret_p95:.2f}" if isinstance(ret_p95, float) else ret_p95
         cprint(BOLD, f"\n  ret(C→A)  p50={ret_p50:.2f} ms  p95={ret_p95_s} ms  (n={len(ret)})")
 
-        # per-hop breakdown
         def _p50(d): return statistics.median(d)
         def _p95(d): return sorted(d)[int(0.95 * len(d)) - 1] if len(d) >= 20 else float('nan')
         cprint(BOLD, f"\n  GPIO per-hop p50 (n={len(ab)} samples):")
@@ -219,7 +284,155 @@ def print_histogram() -> None:
         print(f"    B→C  p50={_p50(bc):.2f} ms  p95={_p95(bc):.2f} ms  min={min(bc):.2f} max={max(bc):.2f}")
         print(f"    C→B  p50={_p50(cb):.2f} ms  p95={_p95(cb):.2f} ms  min={min(cb):.2f} max={max(cb):.2f}")
         print(f"    B→A  p50={_p50(ba):.2f} ms  p95={_p95(ba):.2f} ms  min={min(ba):.2f} max={max(ba):.2f}")
+
+    if sqtx:
+        _draw_histogram("── stack queue measured (Sender ENQ→TX0) ───────────────", sqtx,
+                        GREEN, buckets=[0, 0.25, 0.5, 1, 2, 5, 10, 20, 50])
+        s_mean = statistics.mean(sqtx)
+        s_p50 = statistics.median(sqtx)
+        s_p95 = sorted(sqtx)[int(0.95 * len(sqtx)) - 1] if len(sqtx) >= 20 else "n/a"
+        s_p99 = sorted(sqtx)[int(0.99 * len(sqtx)) - 1] if len(sqtx) >= 100 else "n/a"
+        s_p95_s = f"{s_p95:.2f}" if isinstance(s_p95, float) else s_p95
+        s_p99_s = f"{s_p99:.2f}" if isinstance(s_p99, float) else s_p99
+        cprint(BOLD, f"\n  stackQ Sender avg={s_mean:.2f} ms  p50={s_p50:.2f} ms  p95={s_p95_s} ms  p99={s_p99_s} ms  (n={len(sqtx)})")
+
+    if sqrl:
+        r_mean = statistics.mean(sqrl)
+        r_p50 = statistics.median(sqrl)
+        cprint(BOLD, f"  stackQ Relay  avg={r_mean:.2f} ms  p50={r_p50:.2f} ms  (n={len(sqrl)})")
+
+    if ptx["a2x"]:
+        cprint(BOLD, "\n  stackQ Sender split (avg ms):")
+        print(f"    E→A={statistics.mean(ptx['e2a']):.2f}  A→X={statistics.mean(ptx['a2x']):.2f}  X→C={statistics.mean(ptx['x2c']):.2f}  C→T={statistics.mean(ptx['c2t']):.2f}")
+    if prl["a2x"]:
+        cprint(BOLD, "  stackQ Relay split (avg ms):")
+        print(f"    E→A={statistics.mean(prl['e2a']):.2f}  A→X={statistics.mean(prl['a2x']):.2f}  X→C={statistics.mean(prl['x2c']):.2f}  C→T={statistics.mean(prl['c2t']):.2f}")
+
+    phase_buckets = [0, 10, 20, 30, 40, 50, 60, 70, 80, 90]
+    if ph_tx_enq:
+        _draw_histogram("── phase Sender enqueue (CI %) ─────────────────────────", ph_tx_enq,
+                        CYAN, buckets=phase_buckets, unit="%")
+        cprint(BOLD, f"  phase TX enqueue avg={statistics.mean(ph_tx_enq):.1f}% p50={statistics.median(ph_tx_enq):.1f}%")
+    if ph_tx_tx0:
+        _draw_histogram("── phase Sender tx-submit (CI %) ───────────────────────", ph_tx_tx0,
+                        GREEN, buckets=phase_buckets, unit="%")
+        cprint(BOLD, f"  phase TX tx-submit avg={statistics.mean(ph_tx_tx0):.1f}% p50={statistics.median(ph_tx_tx0):.1f}%")
+    if ph_rl_enq:
+        cprint(BOLD, f"  phase RL enqueue avg={statistics.mean(ph_rl_enq):.1f}% p50={statistics.median(ph_rl_enq):.1f}%")
+    if ph_rl_tx0:
+        cprint(BOLD, f"  phase RL tx-submit avg={statistics.mean(ph_rl_tx0):.1f}% p50={statistics.median(ph_rl_tx0):.1f}%")
     print()
+
+
+def process_stackq_line(source: str, line: str) -> bool:
+    m_enq = RE_STACKQ_ENQ.search(line)
+    m_attq = RE_STACKQ_ATTQ.search(line)
+    m_attx = RE_STACKQ_ATTX.search(line)
+    m_conq = RE_STACKQ_CONQ.search(line)
+    m_tx0 = RE_STACKQ_TX0.search(line)
+
+    stage = None
+    seq = None
+    t_us = None
+
+    if m_enq:
+        if m_enq.group(1) is not None:
+            seq = int(m_enq.group(1))
+            t_us = int(m_enq.group(2))
+        else:
+            seq = int(m_enq.group(3))
+            t_us = int(m_enq.group(4))
+        stage = "E"
+    elif m_attq:
+        seq = int(m_attq.group(1))
+        t_us = int(m_attq.group(2))
+        stage = "A"
+    elif m_attx:
+        seq = int(m_attx.group(1))
+        t_us = int(m_attx.group(2))
+        stage = "X"
+    elif m_conq:
+        seq = int(m_conq.group(1))
+        t_us = int(m_conq.group(2))
+        stage = "C"
+    elif m_tx0:
+        if m_tx0.group(1) is not None:
+            seq = int(m_tx0.group(1))
+            t_us = int(m_tx0.group(2))
+        else:
+            seq = int(m_tx0.group(3))
+            t_us = int(m_tx0.group(4))
+        stage = "T"
+
+    if stage is None:
+        return False
+
+    with lock:
+        st = stackq_pending[source].setdefault(seq, {})
+        st[stage] = t_us
+
+        if stage == "E":
+            ph = _phase_pct(t_us, current_interval_units)
+            if ph is not None:
+                stackq_phase_enq[source].append(ph)
+
+        if "E" not in st or "T" not in st:
+            return True
+
+        t_enq = st["E"]
+        t_tx0 = st["T"]
+        q_ms = (t_tx0 - t_enq) / 1000.0
+        if q_ms < 0:
+            stackq_pending[source].pop(seq, None)
+            return True
+
+        arr = stackq_tx_all if source == "TX" else stackq_rl_all
+        arr.append(q_ms)
+
+        e2a = a2x = x2c = c2t = None
+        if "A" in st:
+            e2a = (st["A"] - st["E"]) / 1000.0
+            if e2a >= 0:
+                stackq_parts[source]["e2a"].append(e2a)
+        if "A" in st and "X" in st:
+            a2x = (st["X"] - st["A"]) / 1000.0
+            if a2x >= 0:
+                stackq_parts[source]["a2x"].append(a2x)
+        if "X" in st and "C" in st:
+            x2c = (st["C"] - st["X"]) / 1000.0
+            if x2c >= 0:
+                stackq_parts[source]["x2c"].append(x2c)
+        if "C" in st:
+            c2t = (st["T"] - st["C"]) / 1000.0
+            if c2t >= 0:
+                stackq_parts[source]["c2t"].append(c2t)
+
+        q_avg = statistics.mean(arr)
+        q_p50 = statistics.median(arr)
+        q_p95 = sorted(arr)[int(0.95 * len(arr)) - 1] if len(arr) >= 20 else None
+
+        enq_phase = _phase_pct(t_enq, current_interval_units)
+        tx0_phase = _phase_pct(t_tx0, current_interval_units)
+        if tx0_phase is not None:
+            stackq_phase_tx0[source].append(tx0_phase)
+
+        stackq_pending[source].pop(seq, None)
+
+    p95_txt = f" p95={q_p95:.2f} ms" if q_p95 is not None else ""
+    phase_txt = ""
+    if enq_phase is not None and tx0_phase is not None:
+        phase_txt = f" phase(enq→tx0)={enq_phase:.1f}%→{tx0_phase:.1f}%"
+
+    split_txt = ""
+    if all(v is not None for v in (e2a, a2x, x2c, c2t)):
+        split_txt = f" split(E→A/A→X/X→C/C→T)={e2a:.2f}/{a2x:.2f}/{x2c:.2f}/{c2t:.2f}ms"
+
+    print(
+        f"  {DIM}[STACKQ {source}] seq={seq:04d} queue={q_ms:.2f} ms"
+        f" avg={q_avg:.2f} ms p50={q_p50:.2f} ms{p95_txt}{phase_txt}{split_txt}{RESET}",
+        flush=True,
+    )
+    return True
 
 # ── Command queues (Python → boards) ─────────────────────────────
 # tx_cmd_queue  → sender serial port  (A-B link CI owner)
@@ -234,6 +447,9 @@ def send_interval(units: int) -> None:
         cprint(RED, f"  {units} out of range (6\u20133200 BLE units, 1 unit = 1.25 ms)")
         return
     cmd = f"INTERVAL {units}\n"
+    global current_interval_units
+    with lock:
+        current_interval_units = units
     tx_cmd_queue.put(cmd)
     rl_cmd_queue.put(cmd)
     cprint(CYAN, f"  \u2192 queued: {cmd.strip()}  ({units * 1.25:.2f} ms)")
@@ -291,6 +507,9 @@ def read_relay(port: str, baud: int, initial_interval_units: int | None) -> None
                     line = raw.decode("utf-8", errors="replace").strip()
                     if not line:
                         continue
+                    process_interval_line(line)
+                    if process_stackq_line("RL", line):
+                        continue
                     m_fwd = RE_B_FWD.search(line)
                     m_ret = RE_B_RET.search(line)
                     if m_fwd:
@@ -330,6 +549,9 @@ def read_sender(port: str, baud: int, initial_interval_units: int | None) -> Non
                     if not raw:
                         continue
                     line = raw.decode("utf-8", errors="replace").strip()
+                    process_interval_line(line)
+                    if process_stackq_line("TX", line):
+                        continue
                     # BRK breakdown line — render compactly, no TX> prefix
                     m_brk = RE_BRK.search(line)
                     if m_brk:
@@ -438,8 +660,9 @@ def main():
         parser.error("--interval must be between 6 and 3200 BLE units  "
                      "(1 unit = 1.25 ms, so 6=7.5 ms, 8=10 ms, 80=100 ms)")
 
-    global window
+    global window, current_interval_units
     window = collections.deque(maxlen=args.window)
+    current_interval_units = args.interval
 
     cprint(BOLD, "═══════════════════════════════════════════════════════")
     cprint(BOLD, "  BLE Round-Trip Latency Meter  (one-way ≈ RTT÷2)")
