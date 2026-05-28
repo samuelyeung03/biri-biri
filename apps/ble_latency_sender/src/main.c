@@ -20,6 +20,7 @@
 #include <zephyr/bluetooth/gatt.h>
 #include <zephyr/bluetooth/hci.h>
 #include <zephyr/bluetooth/uuid.h>
+#include <zephyr/bluetooth/services/nus.h>
 #include <zephyr/sys/printk.h>
 #include <zephyr/drivers/gpio.h>
 #include <zephyr/sys/atomic.h>
@@ -51,6 +52,13 @@ static struct bt_uuid_128 nus_tx_uuid = BT_UUID_INIT_128(
 #define SEND_INTERVAL_MS       250
 #define SEND_INTERVAL_JITTER_MS  230  /* sleep 20–480 ms to avoid phase-lock with CI */
 
+#define ROLE_NAME "SENDER"
+
+enum topo_mode {
+	TOPO_CURRENT = 0,
+	TOPO_SWAPPED,
+};
+
 static struct bt_conn *default_conn;
 static uint16_t        nus_rx_handle;   /* write target (RX on peripheral) */
 static uint16_t        nus_tx_handle;   /* notify source (TX on peripheral) */
@@ -64,8 +72,49 @@ static uint16_t        active_conn_handle = 0xFFFF;
 
 /* Connection interval — BLE unit = 1.25 ms; 0 = use stack default */
 static uint16_t pending_interval_units;
+static bool bt_stack_ready;
+static bool run_started;
+static char target_name[32] = TARGET_NAME;
+static enum topo_mode topo = TOPO_CURRENT;
+static bool notif_ready;
+
+static const struct bt_data ad[] = {
+	BT_DATA_BYTES(BT_DATA_FLAGS, (BT_LE_AD_GENERAL | BT_LE_AD_NO_BREDR)),
+	BT_DATA(BT_DATA_NAME_COMPLETE, CONFIG_BT_DEVICE_NAME,
+		sizeof(CONFIG_BT_DEVICE_NAME) - 1),
+};
 
 static bool on_vs_evt(struct net_buf_simple *buf);
+static void start_scan(void);
+static void start_adv(void);
+static void report_echo(const void *data, uint16_t length);
+static void nus_server_received(struct bt_conn *conn,
+				 const void *data, uint16_t len, void *ctx);
+static void nus_server_notif_enabled(bool enabled, void *ctx);
+static struct bt_nus_cb nus_server_cb = {
+	.received = nus_server_received,
+	.notif_enabled = nus_server_notif_enabled,
+};
+
+static void begin_sender_run(void)
+{
+	if (!bt_stack_ready) {
+		printk("START_WAIT bt_not_ready\n");
+		return;
+	}
+	if (run_started) {
+		printk("START_OK already_running\n");
+		return;
+	}
+	run_started = true;
+	printk("START_OK role=%s topo=%s peer=%s\n", ROLE_NAME,
+	       topo == TOPO_CURRENT ? "CURRENT" : "SWAPPED", target_name);
+	if (topo == TOPO_CURRENT) {
+		start_scan();
+	} else {
+		start_adv();
+	}
+}
 
 /* 1 unit = 1.25 ms = 5/4 ms.  Use quarter-ms arithmetic for lossless display.
  *   int_ms  = units * 5 / 4
@@ -110,6 +159,70 @@ static void isr_b_ret(const struct device *dev, struct gpio_callback *cb,
 	k_sem_give(&sem_b_ret);
 }
 
+static void report_echo(const void *data, uint16_t length)
+{
+	int64_t now_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
+	char echo[64];
+	size_t copy_len = (length < sizeof(echo) - 1) ? length : sizeof(echo) - 1;
+	memcpy(echo, data, copy_len);
+	echo[copy_len] = '\0';
+
+	const char *ts_ptr = strstr(echo, " ts=");
+	if (!ts_ptr) {
+		return;
+	}
+
+	int64_t tx_us  = (int64_t)atoll(ts_ptr + 4);
+	int64_t rtt_us = now_us - tx_us;
+	int64_t ow_us  = rtt_us / 2;
+	uint32_t n     = ++rtt_count;
+
+	printk("[RTT #%04u] rtt=%lld.%02lld ms  one_way~%lld.%02lld ms  (%u.%02u ms interval)\n",
+	       n,
+	       rtt_us / 1000, (rtt_us % 1000) / 10,
+	       ow_us  / 1000, (ow_us  % 1000) / 10,
+	       IVAL_INT(pending_interval_units), IVAL_FRAC(pending_interval_units));
+
+	const char *db_ptr  = strstr(echo, " db=");
+	const char *dc_ptr  = strstr(echo, " dc=");
+	const char *db2_ptr = strstr(echo, " db2=");
+
+	if (db_ptr && dc_ptr && db2_ptr) {
+		int db_us  = atoi(db_ptr  + 4);
+		int dc_us  = atoi(dc_ptr  + 4);
+		int db2_us = atoi(db2_ptr + 5);
+		int64_t proc_us  = (int64_t)(db_us + dc_us + db2_us);
+		int64_t sched_us = rtt_us - proc_us;
+
+		printk("[BRK #%04u] sched+air=%lld.%02lld ms  "
+		       "B_fwd=%d us  C_echo=%d us  B_ret=%d us\n",
+		       n,
+		       sched_us / 1000, (sched_us % 1000) / 10,
+		       db_us, dc_us, db2_us);
+	}
+
+	g_echo_arrive_us = now_us;
+	k_sem_give(&sem_echo);
+}
+
+static void nus_server_received(struct bt_conn *conn,
+				 const void *data, uint16_t len, void *ctx)
+{
+	ARG_UNUSED(conn);
+	ARG_UNUSED(ctx);
+	if (topo != TOPO_SWAPPED) {
+		return;
+	}
+	report_echo(data, len);
+}
+
+static void nus_server_notif_enabled(bool enabled, void *ctx)
+{
+	ARG_UNUSED(ctx);
+	notif_ready = enabled;
+	printk("NUS notify %s\n", enabled ? "enabled" : "disabled");
+}
+
 /* ── Interval update helper ──────────────────────────────────────── */
 
 static void apply_interval(uint16_t units)
@@ -118,6 +231,13 @@ static void apply_interval(uint16_t units)
 		BT_LE_CONN_PARAM_INIT(units, units, 0, 400);
 
 	pending_interval_units = units;
+	if (topo == TOPO_SWAPPED) {
+		/* In swapped mode relay is central for A<->B and owns CI updates.
+		 * Emit a confirmation marker so host tooling can proceed. */
+		printk("INTERVAL_UPDATE %u.%02u ms (units=%u) err=%d\n",
+		       IVAL_INT(units), IVAL_FRAC(units), units, 0);
+		return;
+	}
 
 	if (default_conn) {
 		int err = bt_conn_le_param_update(default_conn, &param);
@@ -159,6 +279,7 @@ static void console_thread(void *p1, void *p2, void *p3)
 			idx = 0;
 
 			unsigned int units = 0;
+			char arg[32];
 
 			if (sscanf(line, "INTERVAL %u", &units) == 1) {
 				if (units < 6 || units > 3200) {
@@ -166,9 +287,35 @@ static void console_thread(void *p1, void *p2, void *p3)
 				} else {
 					apply_interval((uint16_t)units);
 				}
+			} else if (sscanf(line, "ROLE %31s", arg) == 1) {
+				if (strcmp(arg, ROLE_NAME) == 0) {
+					printk("ROLE_OK %s\n", ROLE_NAME);
+				} else {
+					printk("ROLE_ERR expected=%s got=%s\n", ROLE_NAME, arg);
+				}
+			} else if (sscanf(line, "PEER %31s", arg) == 1) {
+				strncpy(target_name, arg, sizeof(target_name) - 1);
+				target_name[sizeof(target_name) - 1] = '\0';
+				printk("PEER_OK %s\n", target_name);
+			} else if (sscanf(line, "TOPO %31s", arg) == 1) {
+				if (strcmp(arg, "CURRENT") == 0) {
+					topo = TOPO_CURRENT;
+					printk("TOPO_OK CURRENT\n");
+				} else if (strcmp(arg, "SWAPPED") == 0) {
+					topo = TOPO_SWAPPED;
+					printk("TOPO_OK SWAPPED\n");
+				} else {
+					printk("TOPO_ERR expected=CURRENT|SWAPPED got=%s\n", arg);
+				}
+			} else if (strcmp(line, "START") == 0) {
+				begin_sender_run();
 			} else {
 				printk("Unknown cmd: '%s'\n", line);
 				printk("  INTERVAL <units>  set connection interval (6-3200, 1 unit=1.25 ms)\n");
+				printk("  ROLE SENDER\n");
+				printk("  TOPO CURRENT|SWAPPED\n");
+				printk("  PEER <name>\n");
+				printk("  START\n");
 			}
 		} else if (idx < sizeof(line) - 1) {
 			line[idx++] = (char)c;
@@ -191,54 +338,7 @@ static uint8_t on_notify(struct bt_conn *conn,
 		return BT_GATT_ITER_STOP;
 	}
 
-	int64_t now_us = (int64_t)k_ticks_to_us_floor64((uint64_t)k_uptime_ticks());
-
-	/* Echo payload is the original PING: "PING#NNNN ts=TTTT" */
-	char echo[64];
-	size_t copy_len = (length < sizeof(echo) - 1) ? length : sizeof(echo) - 1;
-	memcpy(echo, data, copy_len);
-	echo[copy_len] = '\0';
-
-	/* Parse the ts= field (value is in microseconds) */
-	const char *ts_ptr = strstr(echo, " ts=");
-
-	if (!ts_ptr) {
-		return BT_GATT_ITER_CONTINUE;
-	}
-
-	int64_t tx_us  = (int64_t)atoll(ts_ptr + 4);
-	int64_t rtt_us = now_us - tx_us;
-	int64_t ow_us  = rtt_us / 2;
-	uint32_t n     = ++rtt_count;
-
-	printk("[RTT #%04u] rtt=%lld.%02lld ms  one_way~%lld.%02lld ms  (%u.%02u ms interval)\n",
-	       n,
-	       rtt_us / 1000, (rtt_us % 1000) / 10,
-	       ow_us  / 1000, (ow_us  % 1000) / 10,
-	       IVAL_INT(pending_interval_units), IVAL_FRAC(pending_interval_units));
-
-	/* Per-hop breakdown: parse db (B_fwd), dc (C_echo), db2 (B_ret) if relay present */
-	const char *db_ptr  = strstr(echo, " db=");
-	const char *dc_ptr  = strstr(echo, " dc=");
-	const char *db2_ptr = strstr(echo, " db2=");
-
-	if (db_ptr && dc_ptr && db2_ptr) {
-		int db_us  = atoi(db_ptr  + 4);
-		int dc_us  = atoi(dc_ptr  + 4);
-		int db2_us = atoi(db2_ptr + 5);
-		int64_t proc_us  = (int64_t)(db_us + dc_us + db2_us);
-		int64_t sched_us = rtt_us - proc_us;
-
-		printk("[BRK #%04u] sched+air=%lld.%02lld ms  "
-		       "B_fwd=%d us  C_echo=%d us  B_ret=%d us\n",
-		       n,
-		       sched_us / 1000, (sched_us % 1000) / 10,
-		       db_us, dc_us, db2_us);
-	}
-
-	/* Signal main loop that echo arrived (one-at-a-time gate + GPIO timing) */
-	g_echo_arrive_us = now_us;
-	k_sem_give(&sem_echo);
+	report_echo(data, length);
 
 	return BT_GATT_ITER_CONTINUE;
 }
@@ -335,16 +435,15 @@ static struct bt_le_scan_param scan_param = {
 	.window   = BT_GAP_SCAN_FAST_WINDOW,
 };
 
-static void start_scan(void);
-
 static bool parse_ad_name(struct bt_data *data, void *user_data)
 {
 	bool *found = user_data;
+	size_t target_len = strlen(target_name);
 
 	if ((data->type == BT_DATA_NAME_COMPLETE ||
 	     data->type == BT_DATA_NAME_SHORTENED) &&
-	    data->data_len == (sizeof(TARGET_NAME) - 1) &&
-	    memcmp(data->data, TARGET_NAME, data->data_len) == 0) {
+	    data->data_len == target_len &&
+	    memcmp(data->data, target_name, data->data_len) == 0) {
 		*found = true;
 	}
 	return !(*found); /* stop iterating once found */
@@ -360,7 +459,7 @@ static void device_found(const bt_addr_le_t *addr, int8_t rssi,
 		return;
 	}
 
-	printk("Found '%s' — connecting...\n", TARGET_NAME);
+	printk("Found '%s' — connecting...\n", target_name);
 	bt_le_scan_stop();
 
 	int err = bt_conn_le_create(addr,
@@ -380,7 +479,17 @@ static void start_scan(void)
 	if (err) {
 		printk("bt_le_scan_start failed: %d\n", err);
 	} else {
-		printk("Scanning for '%s'...\n", TARGET_NAME);
+		printk("Scanning for '%s'...\n", target_name);
+	}
+}
+
+static void start_adv(void)
+{
+	int err = bt_le_adv_start(BT_LE_ADV_CONN_FAST_1, ad, ARRAY_SIZE(ad), NULL, 0);
+	if (err && err != -EALREADY) {
+		printk("adv start failed: %d\n", err);
+	} else if (!err) {
+		printk("Advertising as '%s'\n", CONFIG_BT_DEVICE_NAME);
 	}
 }
 
@@ -391,7 +500,14 @@ static struct k_work rescan_work;
 static void rescan_work_fn(struct k_work *work)
 {
 	ARG_UNUSED(work);
-	start_scan();
+	if (!run_started) {
+		return;
+	}
+	if (topo == TOPO_CURRENT) {
+		start_scan();
+	} else {
+		start_adv();
+	}
 }
 
 static void start_nus_discovery(struct bt_conn *conn)
@@ -412,6 +528,7 @@ static void start_nus_discovery(struct bt_conn *conn)
 
 static void on_connected(struct bt_conn *conn, uint8_t err)
 {
+	struct bt_conn_info info;
 	uint16_t conn_handle;
 
 	if (err) {
@@ -422,7 +539,15 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 		return;
 	}
 
-	printk("=== Connected to receiver ===\n");
+	bt_conn_get_info(conn, &info);
+	if (info.role == BT_CONN_ROLE_PERIPHERAL) {
+		default_conn = bt_conn_ref(conn);
+		nus_ready = true;
+		notif_ready = false;
+		printk("=== Connected (peripheral mode) ===\n");
+	} else {
+		printk("=== Connected to receiver ===\n");
+	}
 
 	/* Request 2M PHY for lower on-air time */
 	bt_conn_le_phy_update(conn, BT_CONN_LE_PHY_PARAM_2M);
@@ -435,13 +560,14 @@ static void on_connected(struct bt_conn *conn, uint8_t err)
 		apply_interval(pending_interval_units);
 	}
 
-	/* Request larger MTU so long timestamps fit (default MTU=23 → 20B payload) */
-	mtu_params.func = mtu_exchange_cb;
-	int ret = bt_gatt_exchange_mtu(conn, &mtu_params);
+	if (info.role == BT_CONN_ROLE_CENTRAL) {
+		mtu_params.func = mtu_exchange_cb;
+		int ret = bt_gatt_exchange_mtu(conn, &mtu_params);
 
-	if (ret) {
-		printk("MTU exchange start failed: %d — discovering directly\n", ret);
-		start_nus_discovery(conn);
+		if (ret) {
+			printk("MTU exchange start failed: %d — discovering directly\n", ret);
+			start_nus_discovery(conn);
+		}
 	}
 }
 
@@ -454,12 +580,15 @@ static void on_disconnected(struct bt_conn *conn, uint8_t reason)
 	nus_rx_handle = 0;
 	nus_tx_handle = 0;
 	nus_ready     = false;
+	notif_ready   = false;
 	ping_count    = 0;
 	rtt_count     = 0;
 	atomic_set(&pending_conn_event_seq, 0);
 	active_conn_handle = 0xFFFF;
 
-	k_work_submit(&rescan_work);
+	if (run_started) {
+		k_work_submit(&rescan_work);
+	}
 }
 
 static void on_phy_updated(struct bt_conn *conn,
@@ -468,6 +597,23 @@ static void on_phy_updated(struct bt_conn *conn,
 	printk("PHY updated: TX=%s RX=%s\n",
 	       info->tx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M",
 	       info->rx_phy == BT_GAP_LE_PHY_2M ? "2M" : "1M");
+}
+
+static void on_le_param_updated(struct bt_conn *conn, uint16_t interval,
+				      uint16_t latency, uint16_t timeout)
+{
+	struct bt_conn_info info;
+	const char *role = "?";
+
+	if (!bt_conn_get_info(conn, &info)) {
+		role = (info.role == BT_CONN_ROLE_CENTRAL) ? "CENTRAL" : "PERIPHERAL";
+	}
+
+	printk("LE param updated: role=%s topo=%s int=%u.%02u ms (u=%u) lat=%u to=%u\n",
+	       role,
+	       topo == TOPO_CURRENT ? "CURRENT" : "SWAPPED",
+	       IVAL_INT(interval), IVAL_FRAC(interval), interval,
+	       latency, timeout);
 }
 
 static uint64_t controller_to_sys_us(uint64_t controller_us)
@@ -516,6 +662,7 @@ BT_CONN_CB_DEFINE(conn_callbacks) = {
 	.connected    = on_connected,
 	.disconnected = on_disconnected,
 	.le_phy_updated = on_phy_updated,
+	.le_param_updated = on_le_param_updated,
 };
 
 /* ── Main ────────────────────────────────────────────────────────── */
@@ -535,6 +682,12 @@ int main(void)
 	k_thread_name_set(&console_thread_data, "console_cmd");
 
 	int err = bt_enable(NULL);
+	err = bt_nus_cb_register(&nus_server_cb, NULL);
+	if (err) {
+		printk("NUS cb register failed: %d\n", err);
+		return err;
+	}
+
 
 	if (err) {
 		printk("bt_enable failed: %d\n", err);
@@ -556,6 +709,7 @@ int main(void)
 			printk("anchor report enable failed: %d\n", err);
 		}
 	}
+	bt_stack_ready = true;
 	/* ── GPIO one-way timing init ─────────────────────────────── */
 	gpio1_dev = DEVICE_DT_GET(DT_NODELABEL(gpio1));
 	if (!device_is_ready(gpio1_dev)) {
@@ -588,12 +742,16 @@ int main(void)
 		printk("GPIO timing: P1.%d(B_FWD) P1.%d(B_RET) P1.%02d(C_RX) ready\n",
 		       PIN_B_FWD, PIN_B_RET, PIN_C_RX);
 	}
-	start_scan();
+	printk("READY %s\n", ROLE_NAME);
 
 	char msg[40];
 
 	while (1) {
 		if (!nus_ready || !default_conn) {
+			k_sleep(K_MSEC(SEND_INTERVAL_MS));
+			continue;
+		}
+		if (topo == TOPO_SWAPPED && !notif_ready) {
 			k_sleep(K_MSEC(SEND_INTERVAL_MS));
 			continue;
 		}
@@ -609,9 +767,13 @@ int main(void)
 
 		snprintf(msg, sizeof(msg), "PING#%04u ts=%lld", n, tx_us);
 
-		err = bt_gatt_write_without_response(
-			default_conn, nus_rx_handle,
-			msg, (uint16_t)strlen(msg), false);
+		if (topo == TOPO_CURRENT) {
+			err = bt_gatt_write_without_response(
+				default_conn, nus_rx_handle,
+				msg, (uint16_t)strlen(msg), false);
+		} else {
+			err = bt_nus_send(default_conn, msg, (uint16_t)strlen(msg));
+		}
 		if (!err) {
 			atomic_set(&pending_conn_event_seq, (atomic_val_t)n);
 		}

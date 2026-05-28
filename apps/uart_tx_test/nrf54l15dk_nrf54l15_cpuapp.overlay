@@ -1,0 +1,6 @@
+&uart30 {
+	status = "okay";
+	current-speed = <115200>;
+	/delete-property/ hw-flow-control;
+	/* Uses board-default pins: P0.00 (TX), P0.01 (RX) */
+};

@@ -21,6 +21,7 @@ import configparser
 import glob
 import json
 import math
+import itertools
 import re
 import subprocess
 import sys
@@ -74,6 +75,10 @@ RE_SCE = re.compile(r'\bSCE\s+(\d+)\s+(\d+)')
 RE_SCED = re.compile(r'\bSCED\s+(\d+)\s+(\d+)')
 RE_SCEU = re.compile(r'\bSCEU\s+(\d+)\s+(\d+)')
 RE_SCEC = re.compile(r'\bSCEC\s+(\d+)\s+(\d+)')
+RE_DEBUG = re.compile(
+    r'Connected|Disconnected|connect failed|Scanning|Advertising|write failed|relay->|echo err|ready|LE param updated|INTERVAL_UPDATE|ANCHOR_GAP',
+    re.IGNORECASE,
+)
 
 # ── ANSI ──────────────────────────────────────────────────────────
 RESET  = "\033[0m"
@@ -104,6 +109,106 @@ def find_console_port(snr: str) -> str | None:
     if len(matches) >= 2:
         return matches[-1]
     return matches[0] if matches else None
+
+
+def send_cmd_wait_ack(
+    ser: serial.Serial,
+    cmd: str,
+    ack_re: re.Pattern[str],
+    timeout_s: float = 4.0,
+    retries: int = 3,
+) -> bool:
+    """Send one console command and wait for matching ack line."""
+    for attempt in range(1, retries + 1):
+        ser.write((cmd + "\n").encode())
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            try:
+                raw = ser.readline()
+            except serial.SerialException:
+                return False
+            if not raw:
+                continue
+            line = raw.decode("utf-8", errors="replace").strip()
+            if ack_re.search(line):
+                return True
+        if attempt < retries:
+            time.sleep(0.2)
+    return False
+
+
+def orchestrate_nodes(
+    tx_port: str,
+    relay_port: str | None,
+    rx_port: str | None,
+    topology: str,
+    sender_peer: str,
+    relay_peer: str,
+    receiver_peer: str,
+) -> bool:
+    """Configure role/peer and START each board via UART console."""
+    serials: dict[str, serial.Serial] = {}
+    try:
+        for p in {tx_port, relay_port, rx_port}:
+            if not p:
+                continue
+            ser = serial.Serial(p, BAUD, timeout=0.1)
+            ser.reset_input_buffer()
+            serials[p] = ser
+    except serial.SerialException as exc:
+        print(f"{RED}✗ cannot open serial for orchestration: {exc}{RESET}")
+        for ser in serials.values():
+            ser.close()
+        return False
+
+    steps: list[tuple[str, str, re.Pattern[str]]] = [
+        (tx_port, "ROLE SENDER", re.compile(r"\bROLE_OK\s+SENDER\b")),
+        (tx_port, f"TOPO {topology}", re.compile(r"\bTOPO_OK\s+" + re.escape(topology) + r"\b")),
+        (tx_port, f"PEER {sender_peer}", re.compile(r"\bPEER_OK\s+" + re.escape(sender_peer) + r"\b")),
+    ]
+
+    if relay_port:
+        steps.extend([
+            (relay_port, "ROLE RELAY", re.compile(r"\bROLE_OK\s+RELAY\b")),
+            (relay_port, f"TOPO {topology}", re.compile(r"\bTOPO_OK\s+" + re.escape(topology) + r"\b")),
+            (relay_port, f"PEER {relay_peer}", re.compile(r"\bPEER_OK\s+" + re.escape(relay_peer) + r"\b")),
+        ])
+
+    if rx_port:
+        steps.extend([
+            (rx_port, "ROLE RECEIVER", re.compile(r"\bROLE_OK\s+RECEIVER\b")),
+            (rx_port, f"TOPO {topology}", re.compile(r"\bTOPO_OK\s+" + re.escape(topology) + r"\b")),
+            (rx_port, f"PEER {receiver_peer}", re.compile(r"\bPEER_OK\s+" + re.escape(receiver_peer) + r"\b")),
+        ])
+
+    for port, cmd, ack in steps:
+        ok = send_cmd_wait_ack(serials[port], cmd, ack)
+        if not ok:
+            print(f"{RED}✗ command failed on {port}: '{cmd}'{RESET}")
+            for ser in serials.values():
+                ser.close()
+            return False
+
+    # Start receiver first, then relay, then sender.
+    start_steps: list[tuple[str, str, re.Pattern[str]]] = []
+    if rx_port:
+        start_steps.append((rx_port, "START", re.compile(r"\bSTART_OK\b")))
+    if relay_port:
+        start_steps.append((relay_port, "START", re.compile(r"\bSTART_OK\b")))
+    start_steps.append((tx_port, "START", re.compile(r"\bSTART_OK\b")))
+
+    for port, cmd, ack in start_steps:
+        ok = send_cmd_wait_ack(serials[port], cmd, ack)
+        if not ok:
+            print(f"{RED}✗ start failed on {port}: '{cmd}'{RESET}")
+            for ser in serials.values():
+                ser.close()
+            return False
+
+    for ser in serials.values():
+        ser.close()
+
+    return True
 
 
 # ── Per-run state (reset between CIs) ────────────────────────────
@@ -145,6 +250,8 @@ _interval_confirmed = threading.Event()
 _interval_failed    = threading.Event()
 _relay_confirmed    = threading.Event()
 _relay_failed       = threading.Event()
+_rx_confirmed       = threading.Event()
+_rx_failed          = threading.Event()
 _stop = threading.Event()
 
 
@@ -193,6 +300,8 @@ def _reset_run_state() -> None:
     _interval_failed.clear()
     _relay_confirmed.clear()
     _relay_failed.clear()
+    _rx_confirmed.clear()
+    _rx_failed.clear()
     _stop.clear()
 
 
@@ -229,6 +338,8 @@ def _sender_reader(port: str, interval_units: int) -> None:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
+                if RE_DEBUG.search(line):
+                    print(f"  [TX] {line}", flush=True)
                 _consume_sq_stage_line(line)
                 _consume_sce_line(line)
                 m = RE_RTT.search(line)
@@ -387,6 +498,8 @@ def _relay_interval_sender(port: str, interval_units: int) -> None:
                     raw = ser.readline()
                     if raw:
                         line = raw.decode("utf-8", errors="replace").strip()
+                        if line and RE_DEBUG.search(line):
+                            print(f"  [RELAY] {line}", flush=True)
                         _consume_relay_ctrl_markers(line)
                         if RE_INVL.search(line):
                             _relay_confirmed.set()
@@ -409,6 +522,8 @@ def _relay_interval_sender(port: str, interval_units: int) -> None:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
+                if RE_DEBUG.search(line):
+                    print(f"  [RELAY] {line}", flush=True)
                 _consume_relay_ctrl_markers(line)
     except serial.SerialException:
         _relay_failed.set()
@@ -491,9 +606,53 @@ def _receiver_reader(port: str) -> None:
                 line = raw.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
+                if RE_DEBUG.search(line):
+                    print(f"  [RX] {line}", flush=True)
                 _consume_receiver_ctrl_markers(line)
     except serial.SerialException:
         pass
+
+
+def _receiver_interval_sender(port: str, interval_units: int) -> None:
+    """Send INTERVAL to receiver, confirm, then keep parsing receiver markers."""
+    try:
+        with serial.Serial(port, BAUD, timeout=0.1) as ser:
+            for attempt in range(1, MAX_INTERVAL_RETRIES + 1):
+                ser.write(f"INTERVAL {interval_units}\n".encode())
+                deadline = time.monotonic() + CONFIRM_TIMEOUT_S
+                while time.monotonic() < deadline:
+                    raw = ser.readline()
+                    if not raw:
+                        continue
+                    line = raw.decode("utf-8", errors="replace").strip()
+                    if line and RE_DEBUG.search(line):
+                        print(f"  [RX] {line}", flush=True)
+                    _consume_receiver_ctrl_markers(line)
+                    if RE_INVL.search(line):
+                        _rx_confirmed.set()
+                        break
+                if _rx_confirmed.is_set():
+                    break
+                if attempt < MAX_INTERVAL_RETRIES:
+                    print(f"  {YELLOW}↻ receiver: no confirm, retry {attempt}/{MAX_INTERVAL_RETRIES}…{RESET}",
+                          flush=True)
+
+            if not _rx_confirmed.is_set():
+                _rx_failed.set()
+                return
+
+            while not _stop.is_set():
+                raw = ser.readline()
+                if not raw:
+                    continue
+                line = raw.decode("utf-8", errors="replace").strip()
+                if not line:
+                    continue
+                if RE_DEBUG.search(line):
+                    print(f"  [RX] {line}", flush=True)
+                _consume_receiver_ctrl_markers(line)
+    except serial.SerialException:
+        _rx_failed.set()
 
 
 def _consume_receiver_ctrl_markers(line: str) -> None:
@@ -553,7 +712,15 @@ def phase_lock_score(phases_pct: list[float]) -> float | None:
 
 
 # ── Single-CI run ─────────────────────────────────────────────────
-def run_ci(tx_port: str, relay_port: str | None, rx_port: str | None, interval_units: int, target_n: int) -> dict:
+def run_ci(
+    tx_port: str,
+    relay_port: str | None,
+    rx_port: str | None,
+    topology: str,
+    interval_units: int,
+    target_n: int,
+    ci_timeout_s: float,
+) -> dict:
     global _ci_us
     ci_ms = interval_units * 1.25
     _ci_us = int(interval_units * 1250)
@@ -575,7 +742,10 @@ def run_ci(tx_port: str, relay_port: str | None, rx_port: str | None, interval_u
         t_relay.start()
 
     if rx_port:
-        t_rx = threading.Thread(target=_receiver_reader, args=(rx_port,), daemon=True)
+        if topology == "SWAPPED":
+            t_rx = threading.Thread(target=_receiver_interval_sender, args=(rx_port, interval_units), daemon=True)
+        else:
+            t_rx = threading.Thread(target=_receiver_reader, args=(rx_port,), daemon=True)
         t_rx.start()
 
     # Wait until each board either confirms or exhausts all retries
@@ -590,6 +760,9 @@ def run_ci(tx_port: str, relay_port: str | None, rx_port: str | None, interval_u
 
     sender_ok = _interval_confirmed.is_set()
     relay_ok  = _relay_confirmed.is_set()
+    rx_ok = True
+    if rx_port and topology == "SWAPPED":
+        rx_ok = _rx_confirmed.is_set()
 
     if not sender_ok:
         print(f"  {RED}✗ sender interval not confirmed after {MAX_INTERVAL_RETRIES} retries — skipping CI{RESET}",
@@ -615,7 +788,23 @@ def run_ci(tx_port: str, relay_port: str | None, rx_port: str | None, interval_u
                 "gpio_n": 0, "gpio_ab_p50": None, "gpio_bc_p50": None,
                 "gpio_cb_p50": None, "gpio_ba_p50": None}
 
-    label = "sender + relay" if relay_port else "sender"
+    if rx_port and topology == "SWAPPED" and not rx_ok:
+        print(f"  {RED}✗ receiver interval not confirmed after {MAX_INTERVAL_RETRIES} retries — skipping CI{RESET}",
+              flush=True)
+        _stop.set()
+        t.join(timeout=3.0)
+        return {"ci_units": interval_units, "ci_ms": ci_ms, "n": 0,
+                "rtt_p50": None, "rtt_p95": None, "rtt_p99": None,
+                "fwd_p50": None, "fwd_p95": None,
+                "ret_p50": None, "ret_p95": None,
+                "gpio_n": 0, "gpio_ab_p50": None, "gpio_bc_p50": None,
+                "gpio_cb_p50": None, "gpio_ba_p50": None}
+
+    label = "sender + relay"
+    if rx_port and topology == "SWAPPED":
+        label += " + receiver"
+    elif not relay_port:
+        label = "sender"
     print(f"  {GREEN}✓ interval confirmed ({label}){RESET}", flush=True)
 
     # Discard samples collected during the negotiation window
@@ -623,13 +812,17 @@ def run_ci(tx_port: str, relay_port: str | None, rx_port: str | None, interval_u
     with _samples_lock:
         _samples.clear()
 
-    # Collect until we have target_n samples
+    # Collect until we have target_n samples or hit per-CI timeout
+    collect_start = time.monotonic()
     last_report = time.monotonic()
     while True:
         time.sleep(0.5)
         with _samples_lock:
             n_cur = len(_samples)
         if n_cur >= target_n:
+            break
+        if ci_timeout_s > 0 and (time.monotonic() - collect_start) >= ci_timeout_s:
+            print(f"  {YELLOW}⚠ CI timeout after {ci_timeout_s:.0f}s with {n_cur}/{target_n} samples{RESET}", flush=True)
             break
         if time.monotonic() - last_report >= 10.0:
             print(f"  {DIM}  {n_cur}/{target_n} samples collected…{RESET}", flush=True)
@@ -1244,6 +1437,18 @@ def main() -> int:
                         help="Relay serial port (auto-detected if omitted)")
     parser.add_argument("--rx", default=None,
                         help="Receiver serial port for C-side ctrl wait markers (auto-detected if omitted)")
+    parser.add_argument("--no-orchestrate", action="store_true",
+                        help="Do not send ROLE/PEER/START commands before sweep")
+    parser.add_argument("--sender-peer", default="LatencyRLY",
+                        help="Peer name sender should connect to (default: LatencyRLY)")
+    parser.add_argument("--relay-peer", default="LatencyRX",
+                        help="Peer name relay should connect to (default: LatencyRX)")
+    parser.add_argument("--all-role-combos", action="store_true",
+                        help="Try all permutations of (tx,relay,rx) ports and run sweep for valid role matches")
+    parser.add_argument("--topology", choices=["CURRENT", "SWAPPED", "BOTH"], default="CURRENT",
+                        help="BLE+GATT topology mode to run (default: CURRENT)")
+    parser.add_argument("--ci-timeout", type=float, default=120.0, metavar="SEC",
+                        help="Max time per CI to wait for samples before continuing (0 disables; default: 120)")
     args = parser.parse_args()
 
     # Validate intervals
@@ -1251,88 +1456,139 @@ def main() -> int:
     if bad:
         parser.error(f"Intervals out of range (6–3200): {bad}")
 
-    tx_port = args.tx or find_console_port(_SNR_SENDER)
-    if not tx_port:
-        print(f"{RED}Cannot find sender board (snr {_SNR_SENDER}) — is it plugged in?{RESET}")
+    topo_modes = ["CURRENT", "SWAPPED"] if args.topology == "BOTH" else [args.topology]
+
+    any_success = False
+    for topo in topo_modes:
+        tx_port = args.tx or find_console_port(_SNR_SENDER)
+        if not tx_port:
+            print(f"{RED}Cannot find sender board (snr {_SNR_SENDER}) — is it plugged in?{RESET}")
+            continue
+
+        relay_port = args.relay or find_console_port(_SNR_RELAY)
+        if not relay_port:
+            print(f"{YELLOW}⚠ Relay board (snr {_SNR_RELAY}) not found — only sender CI will be updated{RESET}")
+
+        rx_port = args.rx or find_console_port(_SNR_RECEIVER)
+        if not rx_port:
+            print(f"{YELLOW}⚠ Receiver board (snr {_SNR_RECEIVER}) not found — C→B ctrl wait will be unavailable{RESET}")
+
+        combos: list[tuple[str, str | None, str | None, str]] = []
+        if args.all_role_combos and relay_port and rx_port:
+            seen: set[tuple[str, str, str]] = set()
+            for p_tx, p_relay, p_rx in itertools.permutations([tx_port, relay_port, rx_port], 3):
+                key = (p_tx, p_relay, p_rx)
+                if key in seen:
+                    continue
+                seen.add(key)
+                combos.append((p_tx, p_relay, p_rx, f"combo tx={p_tx} relay={p_relay} rx={p_rx}"))
+        else:
+            combos.append((tx_port, relay_port, rx_port, "default"))
+
+        if topo == "CURRENT":
+            sender_peer = args.sender_peer
+            relay_peer = args.relay_peer
+            receiver_peer = "LatencyRLY"
+        else:
+            sender_peer = "LatencyRLY"
+            relay_peer = "LatencyTX"
+            receiver_peer = "LatencyRLY"
+
+        for c_tx, c_relay, c_rx, label in combos:
+            print(f"\n{BOLD}{'═'*55}")
+            print(f"  BLE CI Sweep ({label}, topo={topo})")
+            print(f"{'═'*55}{RESET}")
+            print(f"  TX port   : {c_tx}")
+            print(f"  Relay port: {c_relay or 'not detected'}")
+            print(f"  RX port   : {c_rx or 'not detected'}")
+            print(f"  Intervals : {[f'{v} ({v*1.25:.2f}ms)' for v in args.intervals]}")
+            print(f"  Samples   : {args.samples} per CI")
+            print()
+
+            if not args.no_orchestrate:
+                ok = orchestrate_nodes(
+                    c_tx, c_relay, c_rx,
+                    topo,
+                    sender_peer,
+                    relay_peer,
+                    receiver_peer,
+                )
+                if not ok:
+                    print(f"{YELLOW}⚠ Skipping {label}: role orchestration failed{RESET}")
+                    continue
+                print(f"{GREEN}✓ Role orchestration complete{RESET}")
+                time.sleep(1.0)
+
+            results: list[dict] = []
+            for units in args.intervals:
+                r = run_ci(c_tx, c_relay, c_rx, topo, units, args.samples, args.ci_timeout)
+                results.append(r)
+                if units != args.intervals[-1]:
+                    print(f"  {DIM}Settling 3s before next CI…{RESET}", flush=True)
+                    time.sleep(3)
+
+            any_success = True
+            print_table(results)
+
+            out_dir = create_results_dir()
+            json_path = out_dir / "results.json"
+            summary_path = out_dir / "run_summary.json"
+
+            json_path.write_text(json.dumps(results, indent=2))
+            summary = {
+                "created_at": datetime.now().isoformat(timespec="seconds"),
+                "label": label,
+                "topology": topo,
+                "tx_port": c_tx,
+                "relay_port": c_relay,
+                "rx_port": c_rx,
+                "baud": BAUD,
+                "samples_per_ci": args.samples,
+                "interval_units": args.intervals,
+                "interval_ms": [v * 1.25 for v in args.intervals],
+                "sender_peer": sender_peer,
+                "relay_peer": relay_peer,
+                "receiver_peer": receiver_peer,
+                "orchestrated": not args.no_orchestrate,
+                "results_file": str(json_path),
+            }
+            summary_path.write_text(json.dumps(summary, indent=2))
+
+            print(f"\n{GREEN}✓ Results saved to {json_path}{RESET}")
+            print(f"{GREEN}✓ Run metadata saved to {summary_path}{RESET}")
+
+            if args.out and len(combos) == 1:
+                Path(args.out).write_text(json.dumps(results, indent=2))
+                print(f"\n{GREEN}✓ Results saved to {args.out}{RESET}")
+
+            if not HAS_PLOTLY:
+                continue
+
+            line_fig = plot_results(results, show=not args.no_plot)
+            stacked_fig = plot_component_breakdown(results, show=False)
+            flow_fig = plot_flow_breakdown(results, show=False)
+
+            if line_fig is not None:
+                line_path = out_dir / "latency_vs_ci.html"
+                line_fig.write_html(str(line_path), include_plotlyjs="cdn")
+                print(f"{GREEN}✓ Saved chart: {line_path}{RESET}")
+
+            if stacked_fig is not None:
+                stacked_path = out_dir / "ci_p50_component_stacked.html"
+                stacked_fig.write_html(str(stacked_path), include_plotlyjs="cdn")
+                print(f"{GREEN}✓ Saved chart: {stacked_path}{RESET}")
+
+            if flow_fig is not None:
+                flow_path = out_dir / "ci_p50_flow_stacked.html"
+                flow_fig.write_html(str(flow_path), include_plotlyjs="cdn")
+                print(f"{GREEN}✓ Saved chart: {flow_path}{RESET}")
+
+    if not any_success:
+        print(f"{RED}No sweep executed successfully. Check board firmware roles and ports.{RESET}")
         return 1
-
-    relay_port = args.relay or find_console_port(_SNR_RELAY)
-    if not relay_port:
-        print(f"{YELLOW}⚠ Relay board (snr {_SNR_RELAY}) not found — only sender CI will be updated{RESET}")
-
-    rx_port = args.rx or find_console_port(_SNR_RECEIVER)
-    if not rx_port:
-        print(f"{YELLOW}⚠ Receiver board (snr {_SNR_RECEIVER}) not found — C→B ctrl wait will be unavailable{RESET}")
-
-    print(f"\n{BOLD}{'═'*55}")
-    print(f"  BLE CI Sweep")
-    print(f"{'═'*55}{RESET}")
-    print(f"  TX port   : {tx_port}")
-    print(f"  Relay port: {relay_port or 'not detected'}")
-    print(f"  RX port   : {rx_port or 'not detected'}")
-    print(f"  Intervals : {[f'{v} ({v*1.25:.2f}ms)' for v in args.intervals]}")
-    print(f"  Samples   : {args.samples} per CI")
-    print()
-
-    results: list[dict] = []
-    for units in args.intervals:
-        r = run_ci(tx_port, relay_port, rx_port, units, args.samples)
-        results.append(r)
-        # Brief cooldown between runs so the board settles on new CI
-        if units != args.intervals[-1]:
-            print(f"  {DIM}Settling 3s before next CI…{RESET}", flush=True)
-            time.sleep(3)
-
-    print_table(results)
-
-    # Always persist sweep artifacts to biri-biri/results/<timestamp>/
-    out_dir = create_results_dir()
-    json_path = out_dir / "results.json"
-    summary_path = out_dir / "run_summary.json"
-
-    json_path.write_text(json.dumps(results, indent=2))
-    summary = {
-        "created_at": datetime.now().isoformat(timespec="seconds"),
-        "tx_port": tx_port,
-        "relay_port": relay_port,
-        "rx_port": rx_port,
-        "baud": BAUD,
-        "samples_per_ci": args.samples,
-        "interval_units": args.intervals,
-        "interval_ms": [v * 1.25 for v in args.intervals],
-        "results_file": str(json_path),
-    }
-    summary_path.write_text(json.dumps(summary, indent=2))
-
-    print(f"\n{GREEN}✓ Results saved to {json_path}{RESET}")
-    print(f"{GREEN}✓ Run metadata saved to {summary_path}{RESET}")
-
-    if args.out:
-        Path(args.out).write_text(json.dumps(results, indent=2))
-        print(f"\n{GREEN}✓ Results saved to {args.out}{RESET}")
 
     if not HAS_PLOTLY:
         print(f"\n{YELLOW}Plotly not installed — graph files were not generated (pip install plotly).{RESET}")
-        return 0
-
-    line_fig = plot_results(results, show=not args.no_plot)
-    stacked_fig = plot_component_breakdown(results, show=False)
-    flow_fig = plot_flow_breakdown(results, show=False)
-
-    if line_fig is not None:
-        line_path = out_dir / "latency_vs_ci.html"
-        line_fig.write_html(str(line_path), include_plotlyjs="cdn")
-        print(f"{GREEN}✓ Saved chart: {line_path}{RESET}")
-
-    if stacked_fig is not None:
-        stacked_path = out_dir / "ci_p50_component_stacked.html"
-        stacked_fig.write_html(str(stacked_path), include_plotlyjs="cdn")
-        print(f"{GREEN}✓ Saved chart: {stacked_path}{RESET}")
-
-    if flow_fig is not None:
-        flow_path = out_dir / "ci_p50_flow_stacked.html"
-        flow_fig.write_html(str(flow_path), include_plotlyjs="cdn")
-        print(f"{GREEN}✓ Saved chart: {flow_path}{RESET}")
 
     return 0
 
